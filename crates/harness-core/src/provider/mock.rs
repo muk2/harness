@@ -49,11 +49,49 @@ impl Provider for MockProvider {
             .map(|m| m.content.clone())
             .unwrap_or_default();
 
-        let reply = format!(
-            "You said: \"{}\". This is a deterministic mock reply from the harness \
-             core so you can exercise the full stack without an API key.",
-            last_user.trim()
-        );
+        // Deterministic tool-loop hook: a user message of the form
+        //   /tool <name> <json-args>
+        // makes the mock request that tool (once), so the approval gate and tool loop
+        // can be exercised end-to-end with no API key. After the tool runs, the runtime
+        // feeds back a Role::Tool result and calls us again — we then reply normally.
+        let already_ran_tool = req.messages.iter().any(|m| m.role == Role::Tool);
+        if let Some(rest) = last_user.trim().strip_prefix("/tool ") {
+            if !already_ran_tool {
+                let (name, args) = rest.split_once(' ').unwrap_or((rest, "{}"));
+                let id = "call_mock_1".to_string();
+                let events = vec![
+                    Ok(ProviderEvent::TextDelta("I'll run a tool.".to_string())),
+                    Ok(ProviderEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: name.to_string(),
+                    }),
+                    Ok(ProviderEvent::ToolCallArgsDelta {
+                        id: id.clone(),
+                        delta: args.to_string(),
+                    }),
+                    Ok(ProviderEvent::ToolCallEnd { id }),
+                    Ok(ProviderEvent::Stop(StopReason::ToolUse)),
+                ];
+                return Ok(stream::iter(events).boxed());
+            }
+        }
+
+        let reply = if already_ran_tool {
+            let tool_out = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            format!("Tool finished. Result: {}", tool_out.trim())
+        } else {
+            format!(
+                "You said: \"{}\". This is a deterministic mock reply from the harness \
+                 core so you can exercise the full stack without an API key.",
+                last_user.trim()
+            )
+        };
 
         let words: Vec<String> = reply.split_inclusive(' ').map(|w| w.to_string()).collect();
         let input_tokens = last_user.split_whitespace().count() as u64;

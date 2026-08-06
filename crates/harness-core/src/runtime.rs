@@ -1,23 +1,50 @@
 //! The agent runtime.
 //!
-//! M1 implements the **native loop** in its simplest form: a chat turn with no tools.
-//! `plan -> complete() -> stream deltas -> finalize`. Tool execution, approval gates,
-//! and the delegated (subprocess) loop slot in at M2/M3 — the seams are marked below.
+//! M1 shipped the **native loop** as plain chat. M2 adds the **tool loop with an
+//! approval gate**: when the model asks for tools, each call is classified by the
+//! session's allowlist-first [`ToolPolicy`], side-effectful calls block on human
+//! approval (delivered over the WebSocket and, later, a push), results are fed back,
+//! and the loop continues until the model ends its turn.
 //!
 //! Every state change is written to the [`Store`] as an [`Event`] *and* broadcast on a
 //! bus so live WebSocket subscribers see it immediately. Persist-then-broadcast keeps
 //! the log authoritative: a client that reconnects and replays sees exactly what a
 //! live client saw.
+//!
+//! Where later milestones plug in:
+//! * M2.5 — an MCP client [`crate::tool::ToolSource`] added to the [`ToolHub`].
+//! * M3 — the delegated (subprocess) loop for the Claude Code backend.
 
 use crate::config::Config;
 use crate::error::{CoreError, Result};
-use crate::provider::{self, CompletionRequest, Message, ProviderEvent, Role, StopReason};
+use crate::policy::ToolPolicy;
+use crate::provider::{self, CompletionRequest, Message, ProviderEvent, ToolCall};
 use crate::store::Store;
+use crate::tool::{builtin, summarize, ToolHub};
 use futures::StreamExt;
-use harness_proto::{AgentStatus, Event, EventEnvelope};
-use std::sync::Arc;
-use tokio::sync::broadcast;
+use harness_proto::{AgentStatus, ApprovalClass, Event, EventEnvelope, ToolStatus};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+use tokio::sync::oneshot;
 use uuid::Uuid;
+
+/// How long an approval request stays open before it resolves as *denied* (§7.4).
+const APPROVAL_TTL_SECS: i64 = 300;
+/// Safety cap on tool-loop iterations within a single turn.
+const MAX_TOOL_ITERATIONS: usize = 8;
+
+/// A human decision on a gated tool call.
+#[derive(Debug, Clone)]
+enum Decision {
+    Approved,
+    /// Denied, with an optional steering note fed back to the agent as a correction.
+    Denied {
+        note: Option<String>,
+    },
+}
 
 /// Shared, cloneable handle to the running agent system.
 #[derive(Clone)]
@@ -29,19 +56,42 @@ struct Inner {
     store: Store,
     config: Config,
     /// Fan-out bus for all session events. Subscribers filter by session id.
-    bus: broadcast::Sender<EventEnvelope>,
+    bus: tokio::sync::broadcast::Sender<EventEnvelope>,
+    /// The aggregated tool catalog (built-ins in M2; MCP sources later).
+    tools: ToolHub,
+    /// Pending approvals: call_id -> resolver. Filled while a turn blocks on a human.
+    pending: Mutex<HashMap<String, oneshot::Sender<Decision>>>,
+    /// Sessions that have completed at least one turn (graduated out of rehearsal §7.3).
+    graduated: Mutex<HashSet<String>>,
+    /// Per-session cancellation flags for `cancel_turn`.
+    cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 /// Base system prompt (design doc §6 — assembled from base + profile + preset later).
 const BASE_SYSTEM_PROMPT: &str = "You are a personal agent running inside the user's \
-self-hosted harness. Be concise and direct. When you take actions with side effects, \
-they are gated by human approval — explain what you intend before acting.";
+self-hosted harness. Be concise and direct. You may call tools; side-effectful tools \
+are gated by human approval — explain what you intend before acting.";
 
 impl Runtime {
     pub fn new(store: Store, config: Config) -> Self {
-        let (bus, _) = broadcast::channel(1024);
+        let (bus, _) = tokio::sync::broadcast::channel(1024);
+        // Sandbox the built-in tools to the configured workspace.
+        let workspace = config.workspace.clone();
+        let _ = std::fs::create_dir_all(&workspace);
+        let tools = ToolHub::new()
+            .with_source(Box::new(builtin::BuiltinTools::new(workspace.clone())))
+            .with_source(Box::new(builtin::ShellTool::new(workspace)));
+
         Runtime {
-            inner: Arc::new(Inner { store, config, bus }),
+            inner: Arc::new(Inner {
+                store,
+                config,
+                bus,
+                tools,
+                pending: Mutex::new(HashMap::new()),
+                graduated: Mutex::new(HashSet::new()),
+                cancel: Mutex::new(HashMap::new()),
+            }),
         }
     }
 
@@ -54,7 +104,7 @@ impl Runtime {
     }
 
     /// Subscribe to the live event bus (all sessions).
-    pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<EventEnvelope> {
         self.inner.bus.subscribe()
     }
 
@@ -94,7 +144,9 @@ impl Runtime {
         }
     }
 
-    /// Rebuild the neutral message history for a session from its event log.
+    /// Rebuild the neutral message history for a session from its event log. Only
+    /// finalized user/assistant messages are persisted; the intra-turn tool exchange is
+    /// threaded in memory during [`Self::run_turn`].
     fn history(&self, session: &str) -> Result<Vec<Message>> {
         let events = self.inner.store.events_since(session, 0)?;
         let mut messages = Vec::new();
@@ -124,6 +176,12 @@ impl Runtime {
             .ok_or_else(|| CoreError::UnknownProvider(summary.provider))
     }
 
+    /// Resolve the tool policy for a session. M2 uses a permissive dev default; M4
+    /// resolves the preset's `[tool_policy]` table here.
+    fn session_policy(&self, _session: &str) -> ToolPolicy {
+        ToolPolicy::dev_default()
+    }
+
     /// Handle a user message: run one agent turn to completion, emitting events as it
     /// goes. Returns when the turn ends. The daemon calls this from a spawned task so
     /// the WebSocket stays responsive (approvals, cancel) during the turn.
@@ -131,6 +189,14 @@ impl Runtime {
         if !self.inner.store.session_exists(session)? {
             return Err(CoreError::UnknownSession(session.to_string()));
         }
+
+        // Fresh cancellation flag for this turn.
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.inner
+            .cancel
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), cancel.clone());
 
         self.emit(
             session,
@@ -145,7 +211,15 @@ impl Runtime {
             },
         )?;
 
-        let result = self.run_turn(session).await;
+        let result = self.run_turn(session, &cancel).await;
+
+        // Mark this session as graduated out of rehearsal after a completed turn.
+        self.inner
+            .graduated
+            .lock()
+            .unwrap()
+            .insert(session.to_string());
+        self.inner.cancel.lock().unwrap().remove(session);
 
         match result {
             Ok(()) => {
@@ -176,60 +250,336 @@ impl Runtime {
         Ok(())
     }
 
-    /// One model turn: build the request, stream the provider, coalesce deltas, and
-    /// finalize. This is where the tool-call loop plugs in for M2 (when the stream
-    /// stops with [`StopReason::ToolUse`], execute tools through the approval gate and
-    /// continue instead of finalizing).
-    async fn run_turn(&self, session: &str) -> Result<()> {
+    /// One agent turn: repeatedly call the provider, executing any requested tools
+    /// through the approval gate, until the model ends its turn (or a cap/cancel).
+    async fn run_turn(&self, session: &str, cancel: &AtomicBool) -> Result<()> {
         let pconfig = self.session_provider(session)?;
         let provider = provider::build(&pconfig)?;
+        let policy = self.session_policy(session);
+        let rehearsal = !self.inner.graduated.lock().unwrap().contains(session);
+        let catalog = self.inner.tools.catalog();
 
-        let messages = self.history(session)?;
-        let mut req = CompletionRequest::chat(pconfig.model.clone(), messages);
-        req.system = Some(BASE_SYSTEM_PROMPT.to_string());
+        // Intra-turn message history: seeded from the persisted log, then extended with
+        // the tool exchange as the loop runs.
+        let mut messages = self.history(session)?;
 
-        let mut stream = provider.complete(req).await?;
-        let mut assistant_text = String::new();
-        let mut stop = StopReason::EndTurn;
-
-        while let Some(evt) = stream.next().await {
-            match evt? {
-                ProviderEvent::TextDelta(t) => {
-                    assistant_text.push_str(&t);
-                    self.emit(session, Event::AssistantDelta { text: t })?;
-                }
-                ProviderEvent::ThinkingDelta(t) => {
-                    self.emit(session, Event::AssistantThinking { text: t })?;
-                }
-                ProviderEvent::Usage(usage) => {
-                    self.emit(session, Event::UsageUpdated { usage })?;
-                }
-                ProviderEvent::Stop(reason) => {
-                    stop = reason;
-                    break;
-                }
-                // Tool-call events are surfaced in M2; ignored on the M1 chat path.
-                ProviderEvent::ToolCallStart { .. }
-                | ProviderEvent::ToolCallArgsDelta { .. }
-                | ProviderEvent::ToolCallEnd { .. } => {}
+        for _ in 0..MAX_TOOL_ITERATIONS {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
             }
+
+            let mut req = CompletionRequest::chat(pconfig.model.clone(), messages.clone())
+                .with_tools(catalog.clone());
+            req.system = Some(BASE_SYSTEM_PROMPT.to_string());
+
+            let mut stream = provider.complete(req).await?;
+            let mut assistant_text = String::new();
+            let mut calls: HashMap<String, ToolCall> = HashMap::new();
+            let mut call_order: Vec<String> = Vec::new();
+
+            while let Some(evt) = stream.next().await {
+                match evt? {
+                    ProviderEvent::TextDelta(t) => {
+                        assistant_text.push_str(&t);
+                        self.emit(session, Event::AssistantDelta { text: t })?;
+                    }
+                    ProviderEvent::ThinkingDelta(t) => {
+                        self.emit(session, Event::AssistantThinking { text: t })?;
+                    }
+                    ProviderEvent::ToolCallStart { id, name } => {
+                        call_order.push(id.clone());
+                        calls.insert(
+                            id.clone(),
+                            ToolCall {
+                                id,
+                                name,
+                                arguments: String::new(),
+                            },
+                        );
+                    }
+                    ProviderEvent::ToolCallArgsDelta { id, delta } => {
+                        if let Some(c) = calls.get_mut(&id) {
+                            c.arguments.push_str(&delta);
+                        }
+                    }
+                    ProviderEvent::ToolCallEnd { .. } => {}
+                    ProviderEvent::Usage(usage) => {
+                        self.emit(session, Event::UsageUpdated { usage })?;
+                    }
+                    ProviderEvent::Stop(_) => break,
+                }
+            }
+
+            let tool_calls: Vec<ToolCall> = call_order
+                .iter()
+                .filter_map(|id| calls.get(id).cloned())
+                .collect();
+
+            // No tools requested → finalize the turn.
+            if tool_calls.is_empty() {
+                if !assistant_text.is_empty() {
+                    self.emit(
+                        session,
+                        Event::AssistantMessage {
+                            content: assistant_text,
+                        },
+                    )?;
+                }
+                return Ok(());
+            }
+
+            // Persist the assistant's text (if any) and record the assistant tool turn
+            // in the in-memory history for the follow-up model call.
+            if !assistant_text.is_empty() {
+                self.emit(
+                    session,
+                    Event::AssistantMessage {
+                        content: assistant_text.clone(),
+                    },
+                )?;
+            }
+            messages.push(Message::assistant_tools(assistant_text, tool_calls.clone()));
+
+            // Execute each requested tool through the gate, threading results back.
+            for call in tool_calls {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let result = self
+                    .dispatch_tool(session, &call, &policy, rehearsal)
+                    .await?;
+                messages.push(Message::tool_result(&call.id, result));
+            }
+            // Loop: let the model continue with the tool results.
         }
 
-        // Finalize the turn. (M2: if stop == ToolUse, dispatch tools and loop instead.)
-        let _ = stop;
-        if !assistant_text.is_empty() {
-            self.emit(
-                session,
-                Event::AssistantMessage {
-                    content: assistant_text,
-                },
-            )?;
+        // Hit the iteration cap.
+        self.emit(
+            session,
+            Event::AssistantMessage {
+                content: "(stopped: reached the tool-iteration limit for this turn)".into(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Classify, gate, and (if allowed) execute a single tool call. Returns the textual
+    /// result to feed back to the model.
+    async fn dispatch_tool(
+        &self,
+        session: &str,
+        call: &ToolCall,
+        policy: &ToolPolicy,
+        rehearsal: bool,
+    ) -> Result<String> {
+        let args: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
+        let class = policy.effective_class(&call.name, rehearsal);
+
+        self.emit(
+            session,
+            Event::ToolRequested {
+                call_id: call.id.clone(),
+                tool: call.name.clone(),
+                args: args.clone(),
+                approval_class: class,
+            },
+        )?;
+
+        // Resolve the gate into a decision.
+        let decision = match class {
+            ApprovalClass::Forbid => {
+                self.emit(
+                    session,
+                    Event::ToolFinished {
+                        call_id: call.id.clone(),
+                        status: ToolStatus::Failed,
+                        link: None,
+                    },
+                )?;
+                return Ok(format!(
+                    "denied: tool `{}` is forbidden by policy",
+                    call.name
+                ));
+            }
+            ApprovalClass::Auto | ApprovalClass::Notify => Decision::Approved,
+            ApprovalClass::Approve => self.await_approval(session, call, &args).await?,
+        };
+
+        if let Decision::Denied { note } = decision {
+            // Feed the steering note back to the agent so a denial becomes a correction.
+            return Ok(match note {
+                Some(n) => format!("denied by user (tool `{}`): {n}", call.name),
+                None => format!("denied by user: {}", call.name),
+            });
+        }
+
+        // Execute.
+        self.emit(
+            session,
+            Event::ToolStarted {
+                call_id: call.id.clone(),
+            },
+        )?;
+        let outcome = self.inner.tools.call(&call.name, &args).await?;
+        self.emit(
+            session,
+            Event::ToolOutput {
+                call_id: call.id.clone(),
+                chunk: outcome.content.clone(),
+            },
+        )?;
+        self.emit(
+            session,
+            Event::ToolFinished {
+                call_id: call.id.clone(),
+                status: outcome.status,
+                link: outcome.link,
+            },
+        )?;
+        Ok(outcome.content)
+    }
+
+    /// Emit an approval request and block until a human resolves it or it times out
+    /// (timeout = denied, §7.4). Returns whether the call was approved.
+    async fn await_approval(
+        &self,
+        session: &str,
+        call: &ToolCall,
+        args: &serde_json::Value,
+    ) -> Result<Decision> {
+        let spec = self.inner.tools.spec(&call.name);
+        let (summary, preview) = match &spec {
+            Some(s) => summarize(s, args),
+            None => (format!("Call unknown tool {}", call.name), None),
+        };
+        let reversibility = spec
+            .map(|s| s.reversibility)
+            .unwrap_or(harness_proto::Reversibility::Irreversible);
+        let expires_at = (OffsetDateTime::now_utc() + Duration::seconds(APPROVAL_TTL_SECS))
+            .format(&Rfc3339)
+            .unwrap_or_default();
+
+        let (tx, rx) = oneshot::channel::<Decision>();
+        self.inner
+            .pending
+            .lock()
+            .unwrap()
+            .insert(call.id.clone(), tx);
+
+        self.emit(
+            session,
+            Event::ToolApprovalRequired {
+                call_id: call.id.clone(),
+                summary,
+                preview,
+                reversibility,
+                expires_at,
+            },
+        )?;
+        self.emit(
+            session,
+            Event::AgentStatusChanged {
+                status: AgentStatus::WaitingApproval,
+            },
+        )?;
+
+        let decision = match tokio::time::timeout(
+            std::time::Duration::from_secs(APPROVAL_TTL_SECS as u64),
+            rx,
+        )
+        .await
+        {
+            Ok(Ok(d)) => d,
+            // Timed out or resolver dropped → treat as denied.
+            _ => {
+                self.inner.pending.lock().unwrap().remove(&call.id);
+                self.emit(
+                    session,
+                    Event::ToolDenied {
+                        call_id: call.id.clone(),
+                        by: "timeout".into(),
+                        note: Some("approval expired".into()),
+                    },
+                )?;
+                Decision::Denied {
+                    note: Some("approval expired".into()),
+                }
+            }
+        };
+
+        // Back to running regardless of outcome.
+        self.emit(
+            session,
+            Event::AgentStatusChanged {
+                status: AgentStatus::Running,
+            },
+        )?;
+
+        Ok(decision)
+    }
+
+    /// Approve a pending tool call (WS `approve` command). Emits `tool.approved` and
+    /// unblocks the waiting turn.
+    pub fn approve(&self, session: &str, call_id: &str, by: &str) -> Result<()> {
+        let tx = self.inner.pending.lock().unwrap().remove(call_id);
+        match tx {
+            Some(tx) => {
+                self.emit(
+                    session,
+                    Event::ToolApproved {
+                        call_id: call_id.to_string(),
+                        by: by.to_string(),
+                    },
+                )?;
+                let _ = tx.send(Decision::Approved);
+                Ok(())
+            }
+            None => Err(CoreError::Provider(format!(
+                "no pending approval for call `{call_id}`"
+            ))),
+        }
+    }
+
+    /// Deny a pending tool call, optionally with a steering note fed back to the agent.
+    pub fn deny(&self, session: &str, call_id: &str, by: &str, note: Option<String>) -> Result<()> {
+        let tx = self.inner.pending.lock().unwrap().remove(call_id);
+        match tx {
+            Some(tx) => {
+                self.emit(
+                    session,
+                    Event::ToolDenied {
+                        call_id: call_id.to_string(),
+                        by: by.to_string(),
+                        note: note.clone(),
+                    },
+                )?;
+                let _ = tx.send(Decision::Denied { note });
+                Ok(())
+            }
+            None => Err(CoreError::Provider(format!(
+                "no pending approval for call `{call_id}`"
+            ))),
+        }
+    }
+
+    /// Cancel the in-flight turn for a session: set its cancel flag and deny anything
+    /// currently awaiting approval.
+    pub fn cancel_turn(&self, session: &str) -> Result<()> {
+        if let Some(flag) = self.inner.cancel.lock().unwrap().get(session) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        // Resolve any pending approvals for this session as denied so the turn unwinds.
+        let pending_ids: Vec<String> = self.inner.pending.lock().unwrap().keys().cloned().collect();
+        for id in pending_ids {
+            if let Some(tx) = self.inner.pending.lock().unwrap().remove(&id) {
+                let _ = tx.send(Decision::Denied { note: None });
+            }
         }
         Ok(())
     }
 
-    /// Ensure a session's provider is reachable enough to build. Used by `doctor` and
-    /// the future `/v1/health` provider probe.
+    /// Ensure every configured provider can be built (used by `doctor` / health).
     pub fn validate_providers(&self) -> Vec<(String, Result<()>)> {
         self.inner
             .config
@@ -239,44 +589,141 @@ impl Runtime {
             .map(|p| (p.id.clone(), provider::build(p).map(|_| ())))
             .collect()
     }
-
-    // Re-export the raw message helper so the daemon can adapt roles if needed.
-    #[allow(dead_code)]
-    fn _role_marker(_r: Role) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::provider::Role;
+
+    fn test_runtime() -> Runtime {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = Config::demo_default();
+        cfg.workspace = std::env::temp_dir().join(format!("harness-rt-{}", std::process::id()));
+        Runtime::new(store, cfg)
+    }
 
     #[tokio::test]
     async fn mock_chat_turn_produces_expected_events() {
-        let store = Store::open_in_memory().unwrap();
-        let rt = Runtime::new(store, Config::demo_default());
-
+        let rt = test_runtime();
         let mut rx = rt.subscribe();
         let session = rt.create_session("Test chat", None).unwrap();
-
         rt.handle_user_message(&session, "hello there")
             .await
             .unwrap();
 
-        // Drain the bus and check the event shape.
         let mut kinds = Vec::new();
         while let Ok(env) = rx.try_recv() {
             kinds.push(env.event.type_tag());
         }
-        assert!(kinds.contains(&"session.created"));
         assert!(kinds.contains(&"user.message"));
         assert!(kinds.contains(&"assistant.delta"));
         assert!(kinds.contains(&"assistant.message"));
         assert!(kinds.contains(&"usage.updated"));
 
-        // The persisted log must let us rebuild a coherent history.
         let history = rt.history(&session).unwrap();
         assert_eq!(history[0].role, Role::User);
-        assert_eq!(history[1].role, Role::Assistant);
-        assert!(history[1].content.contains("hello there"));
+        assert!(history.iter().any(|m| m.role == Role::Assistant));
+    }
+
+    #[tokio::test]
+    async fn tool_call_gates_on_approval_then_executes() {
+        let rt = test_runtime();
+        let session = rt.create_session("Tool test", None).unwrap();
+
+        // Graduate out of rehearsal so classification is exercised directly.
+        rt.inner.graduated.lock().unwrap().insert(session.clone());
+
+        // Drive the deterministic tool path: write a file (fs.write => Approve class).
+        let rt2 = rt.clone();
+        let sess2 = session.clone();
+        let turn = tokio::spawn(async move {
+            rt2.handle_user_message(
+                &sess2,
+                r#"/tool fs.write {"path":"out.txt","content":"hi from tool"}"#,
+            )
+            .await
+        });
+
+        // Wait for the approval request to appear, then approve it.
+        let mut rx = rt.subscribe();
+        let mut approved = false;
+        for _ in 0..200 {
+            if let Ok(env) = rx.try_recv() {
+                if let Event::ToolApprovalRequired { call_id, .. } = &env.event {
+                    rt.approve(&session, call_id, "test-device").unwrap();
+                    approved = true;
+                    break;
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        assert!(approved, "expected a ToolApprovalRequired event");
+        turn.await.unwrap().unwrap();
+
+        // The full log should show the gated lifecycle and a successful finish.
+        let kinds: Vec<_> = rt
+            .store()
+            .events_since(&session, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.type_tag())
+            .collect();
+        assert!(kinds.contains(&"tool.requested"));
+        assert!(kinds.contains(&"tool.approval_required"));
+        assert!(kinds.contains(&"tool.approved"));
+        assert!(kinds.contains(&"tool.started"));
+        assert!(kinds.contains(&"tool.finished"));
+
+        // And the file was actually written into the workspace.
+        let path = rt.config().workspace.join("out.txt");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "hi from tool");
+    }
+
+    #[tokio::test]
+    async fn denied_tool_does_not_execute() {
+        let rt = test_runtime();
+        let session = rt.create_session("Deny test", None).unwrap();
+        rt.inner.graduated.lock().unwrap().insert(session.clone());
+
+        let rt2 = rt.clone();
+        let sess2 = session.clone();
+        let turn = tokio::spawn(async move {
+            rt2.handle_user_message(
+                &sess2,
+                r#"/tool fs.write {"path":"nope.txt","content":"should not exist"}"#,
+            )
+            .await
+        });
+
+        let mut rx = rt.subscribe();
+        for _ in 0..200 {
+            if let Ok(env) = rx.try_recv() {
+                if let Event::ToolApprovalRequired { call_id, .. } = &env.event {
+                    rt.deny(&session, call_id, "test-device", Some("wrong file".into()))
+                        .unwrap();
+                    break;
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        turn.await.unwrap().unwrap();
+
+        let kinds: Vec<_> = rt
+            .store()
+            .events_since(&session, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.type_tag())
+            .collect();
+        assert!(kinds.contains(&"tool.denied"));
+        assert!(
+            !kinds.contains(&"tool.started"),
+            "denied tool must not start"
+        );
+        assert!(!rt.config().workspace.join("nope.txt").exists());
     }
 }

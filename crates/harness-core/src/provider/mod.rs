@@ -38,12 +38,32 @@ pub enum Role {
     Tool,
 }
 
-/// A single message in the conversation, in our own neutral representation. Backends
-/// translate this to/from Anthropic `tool_use` blocks, OpenAI `tool_calls`, etc.
+/// A resolved tool call the assistant asked for, in neutral form. Backends translate
+/// this to/from Anthropic `tool_use` blocks, OpenAI `tool_calls`, etc.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Provider-assigned call id, echoed back with the result.
+    pub id: String,
+    /// Namespaced tool name (`server.tool`, e.g. `fs.read`).
+    pub name: String,
+    /// JSON-encoded arguments object.
+    pub arguments: String,
+}
+
+/// A single message in the conversation, in our own neutral representation.
+///
+/// * A [`Role::Assistant`] message may carry `tool_calls` (the model wants tools run).
+/// * A [`Role::Tool`] message carries a `tool_call_id` and the tool's textual result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// Tool calls requested by an assistant turn (empty for plain text).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For [`Role::Tool`] messages: which call this result answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -51,12 +71,34 @@ impl Message {
         Message {
             role: Role::User,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
         Message {
             role: Role::Assistant,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+    /// An assistant turn that requested tool calls.
+    pub fn assistant_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Message {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+    /// A tool result being fed back to the model.
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Message {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.into()),
         }
     }
 }
@@ -69,7 +111,8 @@ pub struct CompletionRequest {
     pub model: String,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
-    // Tools are threaded here in M2; kept out of the M1 chat path deliberately.
+    /// Tools offered to the model this turn (M2). Empty = plain chat.
+    pub tools: Vec<crate::tool::ToolSpec>,
 }
 
 impl CompletionRequest {
@@ -81,7 +124,14 @@ impl CompletionRequest {
             model: model.into(),
             max_tokens: 4096,
             temperature: None,
+            tools: Vec::new(),
         }
+    }
+
+    /// Attach the tool catalog offered to the model this turn.
+    pub fn with_tools(mut self, tools: Vec<crate::tool::ToolSpec>) -> Self {
+        self.tools = tools;
+        self
     }
 }
 
