@@ -166,7 +166,12 @@ Tag a `v*` release to trigger cross-compiled daemon/TUI artifacts
 | M6 | Context folding, scheduling, sandboxing, Windows, web | future |
 
 "Scaffolded" means the types, seams, and docs exist and compile — the in-source `M2:` /
-`M3:` markers show exactly where each lands. The full plan is [docs/DESIGN.md](docs/DESIGN.md).
+`M3:` markers show exactly where each lands. The full plan is [docs/DESIGN.md](docs/DESIGN.md);
+the live progress tracker is the [roadmap epic](http://100.113.110.34:3001/Muk/harness/issues/12).
+
+**Setting it up / what needs you:** [docs/OPERATING.md](docs/OPERATING.md) lists every
+step that requires the operator (API keys, Tailscale, the iOS Xcode project, an Apple
+Developer account for push/TestFlight) versus what the build handles automatically.
 
 ---
 
