@@ -1,0 +1,66 @@
+name: harness release
+
+# Cross-compile the daemon + TUI for the supported targets and attach them to a
+# Forgejo release when a v* tag is pushed. macOS signing is added later (design doc §9).
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    container:
+      image: rust:latest
+      volumes:
+        - cargo-cache:/usr/local/cargo/registry
+        - cargo-git-cache:/usr/local/cargo/git
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+    steps:
+      - name: Install Node.js + cross deps
+        run: |
+          apt-get update && apt-get install -y nodejs gcc-aarch64-linux-gnu
+          rm -rf /var/lib/apt/lists/*
+          rustup target add ${{ matrix.target }}
+      - uses: actions/checkout@v4
+      - name: Build daemon + TUI
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target ${{ matrix.target }} --bin harnessd --bin harness-tui
+      - name: Package
+        run: |
+          DIR="harness-${{ matrix.target }}"
+          mkdir -p "$DIR"
+          cp target/${{ matrix.target }}/release/harnessd target/${{ matrix.target }}/release/harness-tui "$DIR/"
+          tar czf "$DIR.tar.gz" "$DIR"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: harness-${{ matrix.target }}
+          path: harness-*.tar.gz
+
+  build-macos:
+    runs-on: macos-m4
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - name: Build daemon + TUI
+        run: cargo build --release --target ${{ matrix.target }} --bin harnessd --bin harness-tui
+      - name: Package (macOS signing is a later milestone)
+        run: |
+          DIR="harness-${{ matrix.target }}"
+          mkdir -p "$DIR"
+          cp target/${{ matrix.target }}/release/harnessd target/${{ matrix.target }}/release/harness-tui "$DIR/"
+          tar czf "$DIR.tar.gz" "$DIR"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: harness-${{ matrix.target }}
+          path: harness-*.tar.gz

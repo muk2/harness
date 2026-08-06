@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# End-to-end smoke test: boot harnessd with the zero-key mock provider, then drive a
+# full chat turn through the TUI's headless `--script` mode and assert the expected
+# event stream comes back. This is the "daemon is testable headless" story from design
+# doc §11.2 — agents (and CI) use it to self-verify a change end to end.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> building harnessd + harness-tui"
+cargo build --bin harnessd --bin harness-tui
+
+TMP="$(mktemp -d)"
+CONFIG="$TMP/harnessd.toml"
+PORT=8799
+BASE="http://127.0.0.1:$PORT"
+
+cat > "$CONFIG" <<EOF
+user_name = "ci"
+[server]
+bind = "127.0.0.1:$PORT"
+db_path = "harness.db"
+[roles]
+main = "mock"
+[[providers]]
+id = "mock"
+kind = "mock"
+model = "mock-1"
+enabled = true
+EOF
+
+echo "==> starting daemon"
+./target/debug/harnessd --config "$CONFIG" serve > "$TMP/daemon.log" 2>&1 &
+DAEMON_PID=$!
+trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
+
+# Wait for the daemon to answer /v1/health.
+for i in $(seq 1 30); do
+  if curl -fsS "$BASE/v1/health" >/dev/null 2>&1; then break; fi
+  sleep 0.3
+done
+curl -fsS "$BASE/v1/health" >/dev/null || { echo "daemon never became healthy"; cat "$TMP/daemon.log"; exit 1; }
+
+echo "==> driving a chat turn via harness-tui --script"
+OUT="$(./target/debug/harness-tui --url "$BASE" --script "smoke test hello")"
+echo "$OUT"
+
+# Assertions: the turn must produce the streaming + terminal events and finish idle.
+for expected in "welcome:" "event: session.created" "event: user.message" \
+                "event: assistant.delta" "event: assistant.message" \
+                "event: usage.updated" "done (Idle)"; do
+  echo "$OUT" | grep -qF "$expected" || { echo "MISSING: $expected"; exit 1; }
+done
+
+echo "==> e2e smoke OK"

@@ -1,0 +1,15 @@
+[package]
+name = "harness-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared client<->daemon protocol types for the harness agentic system (serde <-> Swift Codable)."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+# Golden-fixture contract tests round-trip every type through proto-fixtures/*.json.

@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 15, "session": "s_9f2c", "ts": "2026-08-06T14:02:26Z", "event": { "type": "session.error", "code": "provider_unreachable", "message": "anthropic API timeout", "recoverable": true } }

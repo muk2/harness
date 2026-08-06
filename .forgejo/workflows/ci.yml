@@ -1,0 +1,150 @@
+name: harness CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# sccache wraps rustc for a compilation cache; CARGO_INCREMENTAL=0 keeps the sccache
+# hit rate high (incremental artifacts poison a shared cache).
+env:
+  SCCACHE_DIR: /root/.cache/sccache
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  # ── fmt + clippy (fast gate) ─────────────────────────────────────
+  lint:
+    runs-on: ubuntu-latest
+    container:
+      image: rust:latest
+      volumes:
+        - cargo-cache:/usr/local/cargo/registry
+        - cargo-git-cache:/usr/local/cargo/git
+        - sccache-cache:/root/.cache/sccache
+    steps:
+      - name: Install Node.js (required by Forgejo actions) + sccache
+        env:
+          RUSTC_WRAPPER: ""
+        run: |
+          apt-get update && apt-get install -y nodejs
+          rm -rf /var/lib/apt/lists/*
+          rustup component add rustfmt clippy
+          SCCACHE_VER="v0.9.1"
+          case "$(uname -m)" in
+            x86_64)  TRIPLE="x86_64-unknown-linux-musl" ;;
+            aarch64) TRIPLE="aarch64-unknown-linux-musl" ;;
+          esac
+          curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-${TRIPLE}.tar.gz" \
+            | tar xz --strip-components=1 -C /usr/local/bin/ "sccache-${SCCACHE_VER}-${TRIPLE}/sccache"
+
+      - uses: actions/checkout@v4
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy (-D warnings)
+        env:
+          RUSTC_WRAPPER: sccache
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats 2>/dev/null || true
+
+  # ── test (workspace + proto golden fixtures) ─────────────────────
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: rust:latest
+      volumes:
+        - cargo-cache:/usr/local/cargo/registry
+        - cargo-git-cache:/usr/local/cargo/git
+        - sccache-cache:/root/.cache/sccache
+    steps:
+      - name: Install Node.js + sccache
+        env:
+          RUSTC_WRAPPER: ""
+        run: |
+          apt-get update && apt-get install -y nodejs
+          rm -rf /var/lib/apt/lists/*
+          SCCACHE_VER="v0.9.1"
+          case "$(uname -m)" in
+            x86_64)  TRIPLE="x86_64-unknown-linux-musl" ;;
+            aarch64) TRIPLE="aarch64-unknown-linux-musl" ;;
+          esac
+          curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/sccache-${SCCACHE_VER}-${TRIPLE}.tar.gz" \
+            | tar xz --strip-components=1 -C /usr/local/bin/ "sccache-${SCCACHE_VER}-${TRIPLE}/sccache"
+
+      - uses: actions/checkout@v4
+
+      - name: cargo test --workspace
+        env:
+          RUSTC_WRAPPER: sccache
+        run: cargo test --workspace --all-targets
+
+      # The proto golden-fixture contract test is the drift guard between Rust and
+      # Swift. Run it explicitly so a failure is obvious in the log.
+      - name: protocol fixture contract test
+        env:
+          RUSTC_WRAPPER: sccache
+        run: cargo test -p harness-proto --test fixtures
+
+      - name: end-to-end smoke (daemon + TUI script mode)
+        env:
+          RUSTC_WRAPPER: sccache
+        run: bash scripts/e2e-smoke.sh
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats 2>/dev/null || true
+
+  # ── iOS build + tests + macOS daemon build (native, no containers) ──
+  ios:
+    runs-on: macos-m4
+    steps:
+      - uses: actions/checkout@v4
+
+      # Warm the cargo registry from the Tailnet Minio cache (inline pattern — the
+      # act_runner build here does not resolve cross-repo composite actions, so we
+      # vendor the mc steps; they degrade to a no-op when MINIO_* is unset).
+      - name: Restore cargo cache (Minio)
+        env:
+          MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
+          MINIO_ACCESS_KEY: ${{ secrets.MINIO_ACCESS_KEY }}
+          MINIO_SECRET_KEY: ${{ secrets.MINIO_SECRET_KEY }}
+        run: |
+          if [ -z "$MINIO_ENDPOINT" ]; then echo "no minio secrets — skipping"; exit 0; fi
+          command -v mc >/dev/null 2>&1 || {
+            curl -fsSL https://dl.min.io/client/mc/release/darwin-arm64/mc -o /tmp/mc
+            chmod +x /tmp/mc && export PATH="/tmp:$PATH"
+          }
+          mc alias set ci "$MINIO_ENDPOINT" "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY" >/dev/null || exit 0
+          mkdir -p "$HOME/.cargo/registry"
+          mc cp --recursive --quiet "ci/cargo-cache/${GITHUB_REPOSITORY}/registry/" "$HOME/.cargo/registry/" 2>/dev/null || true
+
+      - name: Build macOS daemon
+        run: cargo build --bin harnessd --release
+
+      - name: Build + test iOS app
+        run: |
+          if [ -d ios/HarnessApp.xcodeproj ]; then
+            xcodebuild -scheme HarnessApp \
+              -destination 'generic/platform=iOS Simulator' \
+              build test
+          else
+            echo "::notice::No HarnessApp.xcodeproj yet — see ios/README.md. Skipping xcodebuild."
+          fi
+
+      - name: Save cargo cache (Minio)
+        if: always()
+        env:
+          MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
+          MINIO_ACCESS_KEY: ${{ secrets.MINIO_ACCESS_KEY }}
+          MINIO_SECRET_KEY: ${{ secrets.MINIO_SECRET_KEY }}
+        run: |
+          if [ -z "$MINIO_ENDPOINT" ]; then exit 0; fi
+          command -v mc >/dev/null 2>&1 || exit 0
+          mc alias set ci "$MINIO_ENDPOINT" "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY" >/dev/null || exit 0
+          mc cp --recursive --quiet "$HOME/.cargo/registry/" "ci/cargo-cache/${GITHUB_REPOSITORY}/registry/" || true

@@ -1,0 +1,1 @@
+{ "type": "welcome", "protocol": 1, "daemon": "harnessd/0.1.0", "capabilities": ["approvals", "mcp_oauth", "multi_provider"], "user": { "name": "muk" } }

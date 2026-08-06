@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 9, "session": "s_9f2c", "ts": "2026-08-06T14:02:20Z", "event": { "type": "tool.denied", "call_id": "call_17", "by": "iphone-muk", "note": "wrong repo" } }

@@ -1,0 +1,16 @@
+{
+  "name": "harness-rust",
+  "build": { "dockerfile": "Dockerfile" },
+  "workspaceFolder": "/workspace",
+  "mounts": [
+    "source=harness-cargo-registry,target=/usr/local/cargo/registry,type=volume",
+    "source=harness-cargo-git,target=/usr/local/cargo/git,type=volume",
+    "source=harness-target,target=/workspace/target,type=volume"
+  ],
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
+    }
+  },
+  "postCreateCommand": "cargo fetch"
+}

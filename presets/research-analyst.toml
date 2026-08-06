@@ -1,0 +1,30 @@
+# Research analyst — searches the web and writes reports to ONE workspace directory.
+# Writes are confined to the configured filesystem scope; nothing else is reachable.
+
+[preset]
+id = "research-analyst"
+name = "Research analyst"
+description = "Researches a question across the web and writes a report to your workspace."
+
+[providers]
+main = "role:main"
+fast = "role:fast"
+
+[[services]]
+mcp = "web-search"
+
+[[services]]
+mcp = "web-fetch"
+
+[[services]]
+mcp = "filesystem"
+scopes = ["fs:read", "fs:write"]
+config_prompts = ["Which workspace directory may reports be written to?"]
+
+[tool_policy]
+default = "forbid"
+"web-search.*"     = "auto"
+"web-fetch.*"      = "auto"
+"filesystem.read_*"  = "auto"
+"filesystem.list_*"  = "auto"
+"filesystem.write_*" = "notify"     # writes confined to the workspace dir; inform after

@@ -1,0 +1,32 @@
+# Morning brief — read-only. Summarizes calendar + web into a daily digest.
+# Safe by construction: it declares no write/send tools, so allowlist-first policy
+# (default = "forbid") makes side effects impossible regardless of what the model asks.
+
+[preset]
+id = "morning-brief"
+name = "Morning brief"
+description = "Summarizes your day: calendar, news, and anything you follow. Read-only."
+
+[providers]
+main = "role:main"
+fast = "role:fast"          # title/summary steps route to the cheaper model
+
+[[services]]
+mcp = "web-search"
+
+[[services]]
+mcp = "web-fetch"
+
+[[services]]
+mcp = "calendar"
+scopes = ["calendar:read"]  # least privilege — read only
+
+[tool_policy]
+default = "forbid"          # allowlist-first
+"web-search.*"   = "auto"
+"web-fetch.*"    = "auto"
+"calendar.list_*" = "auto"
+"calendar.get_*"  = "auto"
+
+[schedule]
+enabled = false             # e.g. "0 7 * * 1-5" for weekday mornings

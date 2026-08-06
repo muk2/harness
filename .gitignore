@@ -1,0 +1,26 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock.orig
+
+# Databases / local state
+*.db
+*.db-shm
+*.db-wal
+harness.db*
+
+# macOS / editors
+.DS_Store
+.vscode/*
+!.vscode/launch.json
+.idea/
+
+# iOS build products
+ios/**/build/
+ios/**/DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# Secrets / local config
+*.local.toml
+.env

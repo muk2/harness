@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 7, "session": "s_9f2c", "ts": "2026-08-06T14:02:16Z", "event": { "type": "tool.approval_required", "call_id": "call_17", "summary": "Create pull request fix/timeout-retry -> main on muk/harness", "preview": { "kind": "diff", "patch": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n" }, "reversibility": "reversible", "expires_at": "2026-08-06T14:07:16Z" } }

@@ -1,0 +1,181 @@
+//! REST handlers (design doc §5.3). CRUD + operability; the live stream is the WS.
+
+use crate::server::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+
+/// `GET /v1/health` — per-subsystem status the iOS health screen surfaces (§9).
+pub async fn health(State(st): State<AppState>) -> impl IntoResponse {
+    let providers: Vec<ProviderHealth> = st
+        .runtime
+        .validate_providers()
+        .into_iter()
+        .map(|(id, res)| ProviderHealth {
+            id,
+            // M1 only checks that the backend *builds* (key present, kind supported).
+            // A live reachability probe is added alongside the MCP hub in M2.
+            status: if res.is_ok() { "ok" } else { "error" }.to_string(),
+            detail: res.err().map(|e| e.to_string()),
+        })
+        .collect();
+
+    let all_ok = providers.iter().all(|p| p.status == "ok");
+    let body = HealthResponse {
+        status: if all_ok { "ok" } else { "degraded" }.to_string(),
+        version: st.version.to_string(),
+        uptime_secs: st.uptime_secs(),
+        providers,
+    };
+    Json(body)
+}
+
+#[derive(Serialize)]
+pub struct HealthResponse {
+    status: String,
+    version: String,
+    uptime_secs: u64,
+    providers: Vec<ProviderHealth>,
+}
+
+#[derive(Serialize)]
+pub struct ProviderHealth {
+    id: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+/// `GET /v1/version`.
+pub async fn version(State(st): State<AppState>) -> impl IntoResponse {
+    Json(
+        serde_json::json!({ "daemon": format!("harnessd/{}", st.version), "protocol": harness_proto::PROTOCOL_VERSION }),
+    )
+}
+
+/// `GET /v1/sessions` — list sessions, most recent first.
+pub async fn list_sessions(State(st): State<AppState>) -> Result<Json<Vec<SessionDto>>, ApiError> {
+    let sessions = st.runtime.store().list_sessions()?;
+    Ok(Json(sessions.into_iter().map(SessionDto::from).collect()))
+}
+
+#[derive(Serialize)]
+pub struct SessionDto {
+    id: String,
+    title: String,
+    provider: String,
+    tool_policy: String,
+    created_at: String,
+    last_seq: u64,
+    last_activity: String,
+}
+
+impl From<harness_core::store::SessionSummary> for SessionDto {
+    fn from(s: harness_core::store::SessionSummary) -> Self {
+        SessionDto {
+            id: s.id,
+            title: s.title,
+            provider: s.provider,
+            tool_policy: s.tool_policy,
+            created_at: s.created_at,
+            last_seq: s.last_seq,
+            last_activity: s.last_activity,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateSessionBody {
+    #[serde(default = "default_title")]
+    title: String,
+    #[serde(default)]
+    provider: Option<String>,
+}
+fn default_title() -> String {
+    "New session".to_string()
+}
+
+/// `POST /v1/sessions` — create a session (provider optional; defaults to `main`).
+pub async fn create_session(
+    State(st): State<AppState>,
+    Json(body): Json<CreateSessionBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = st
+        .runtime
+        .create_session(&body.title, body.provider.as_deref())?;
+    Ok(Json(serde_json::json!({ "id": id })))
+}
+
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    #[serde(default)]
+    from_seq: u64,
+}
+
+/// `GET /v1/sessions/:id/events?from_seq=N` — backfill without a WebSocket.
+pub async fn session_events(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<EventsQuery>,
+) -> Result<Json<Vec<harness_proto::EventEnvelope>>, ApiError> {
+    let events = st.runtime.store().events_since(&id, q.from_seq)?;
+    Ok(Json(events))
+}
+
+/// `GET /v1/providers` — configured providers and enabled state.
+pub async fn list_providers(State(st): State<AppState>) -> impl IntoResponse {
+    let providers: Vec<_> = st
+        .runtime
+        .config()
+        .providers
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "kind": p.kind,
+                "model": p.model,
+                "enabled": p.enabled,
+            })
+        })
+        .collect();
+    Json(providers)
+}
+
+/// Pairing — scaffolded (design doc §8). Returns 501 until the device-token flow lands.
+pub async fn pair_start() -> impl IntoResponse {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "pairing lands in M4 (design doc §8)",
+    )
+}
+pub async fn pair_complete() -> impl IntoResponse {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "pairing lands in M4 (design doc §8)",
+    )
+}
+
+/// Maps a [`harness_core::CoreError`] onto an HTTP response with a stable code.
+pub struct ApiError(harness_core::CoreError);
+
+impl From<harness_core::CoreError> for ApiError {
+    fn from(e: harness_core::CoreError) -> Self {
+        ApiError(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        use harness_core::CoreError::*;
+        let status = match &self.0 {
+            UnknownSession(_) | UnknownProvider(_) => StatusCode::NOT_FOUND,
+            Config(_) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let body =
+            Json(serde_json::json!({ "code": self.0.code(), "message": self.0.to_string() }));
+        (status, body).into_response()
+    }
+}

@@ -1,0 +1,1 @@
+{ "type": "hello", "protocol": 1, "client": "ios/0.3.0", "device_token": "dt_abc123", "capabilities": ["approvals", "push"] }

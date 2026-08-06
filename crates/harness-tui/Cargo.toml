@@ -1,0 +1,24 @@
+[package]
+name = "harness-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Terminal client for harnessd: session list, streaming transcript, approval cards (ratatui)."
+
+[[bin]]
+name = "harness-tui"
+path = "src/main.rs"
+
+[dependencies]
+harness-proto.workspace = true
+tokio.workspace = true
+futures.workspace = true
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+ratatui = "0.28"
+crossterm = { version = "0.28", features = ["event-stream"] }

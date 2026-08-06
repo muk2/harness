@@ -1,0 +1,33 @@
+# Repo assistant — works on issues, opens PRs, runs tests. NEVER merges.
+# Elevated-risk profile: it both reads untrusted content (issues, PR comments) and
+# holds write tools, so branch/PR creation gates on approval and merge is forbidden.
+
+[preset]
+id = "repo-assistant"
+name = "Repo assistant"
+description = "Works on issues, opens PRs, runs tests. Never merges."
+
+[providers]
+main = "role:main"
+fast = "role:fast"
+
+[[services]]
+mcp = "github"
+scopes = ["repo:read", "pull_request:write", "contents:write"]
+config_prompts = ["Which repositories may this agent touch?"]
+
+[[services]]
+mcp = "shell"
+config_prompts = ["Working directory for checkouts?"]
+
+[tool_policy]
+default = "forbid"                       # presets are allowlist-first
+"github.list_*"              = "auto"
+"github.get_*"               = "auto"
+"shell.exec"                 = "approve"
+"github.create_branch"       = "notify"
+"github.create_pull_request" = "approve"
+"github.merge_pull_request"  = "forbid"
+
+[schedule]
+enabled = false

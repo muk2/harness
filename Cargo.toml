@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/harness-proto",
+    "crates/harness-core",
+    "crates/harnessd",
+    "crates/harness-tui",
+    "crates/harness-relay",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+authors = ["Muk"]
+repository = "http://100.113.110.34:3001/Muk/harness"
+
+[workspace.dependencies]
+# Internal
+harness-proto = { path = "crates/harness-proto" }
+harness-core = { path = "crates/harness-core" }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+futures = "0.3"
+async-trait = "0.1"
+
+# Web / protocol
+axum = { version = "0.7", features = ["ws", "macros"] }
+tower-http = { version = "0.5", features = ["trace", "cors"] }
+tokio-tungstenite = "0.23"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Storage
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# Utilities
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "macros"] }
+directories = "5"
+rand = "0.8"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

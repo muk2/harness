@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 1, "session": "s_9f2c", "ts": "2026-08-06T14:02:11Z", "event": { "type": "session.created", "title": "Email triage", "provider": "anthropic-api", "tool_policy": "email-triage" } }

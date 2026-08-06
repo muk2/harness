@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 13, "session": "s_9f2c", "ts": "2026-08-06T14:02:24Z", "event": { "type": "agent.status", "status": "waiting_approval" } }

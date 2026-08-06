@@ -1,0 +1,190 @@
+# harness
+
+A self-hosted, per-user **agentic harness**. You run one daemon (`harnessd`) on an
+always-on machine you own; two thin clients — a Rust **TUI** and a Swift **iOS app** —
+connect to it over Tailscale to drive agents, watch them work, and approve the actions
+that touch the outside world. Think Home Assistant, but the "home" is your agents:
+**one daemon = one user, zero credential custody by anyone else.**
+
+> Status: **M0 + M1 complete and tested** — the daemon streams a real agent loop over a
+> versioned protocol; the TUI is a working client; the iOS app and the tool/approval
+> and preset machinery are scaffolded against the same contract. See
+> [Milestones](#milestones) and [docs/DESIGN.md](docs/DESIGN.md).
+
+---
+
+## Why
+
+- **You hold your own keys.** Every API key, OAuth grant, and session lives only on
+  your machine. The one thing anyone hosts centrally is a *content-free* push relay.
+- **Provider-pluggable.** API keys, local models, and (later) official vendor CLIs all
+  sit behind one trait, each independently disable-able.
+- **Human-in-the-loop by design.** Side-effectful tool calls gate on approval,
+  deliverable to your phone. Safety is *structural* — an agent without a "send" tool
+  cannot send, no matter what a prompt-injected email tells it to do.
+- **A friend can install it in 15 minutes** given Tailscale.
+
+---
+
+## Architecture at a glance
+
+```
+ Rust TUI  ─┐                          ┌─ LLM backends (API / local / CLI)
+ iOS app   ─┼─ WS + REST over Tailscale ─┤
+ (future)  ─┘        (device token)     ├─ MCP servers (Gmail, GitHub, shell…)  [M2]
+                        │               └─ APNs push relay (the only hosted piece)
+             ┌──────────┴───────────┐
+             │      harnessd        │  API server (axum WS+REST) · agent runtime
+             │  (this repo, Rust)   │  · provider layer · SQLite event log
+             └──────────────────────┘
+```
+
+The **session event log** is the core abstraction: every session is an append-only,
+sequenced list of events in SQLite, and the WebSocket stream *is* that log. That single
+decision gives multi-client attach, resume-after-disconnect, an audit trail, and a
+debugging story for free. Full rationale in [docs/DESIGN.md](docs/DESIGN.md) §5.2 and
+[ADR-0001](docs/adr/0001-event-log-as-protocol.md).
+
+---
+
+## Repository layout
+
+```
+harness/
+├── crates/
+│   ├── harness-proto/   # wire protocol types (serde) + golden-fixture contract tests
+│   ├── harness-core/    # provider layer, SQLite event log, agent runtime
+│   ├── harnessd/        # the daemon: axum WS+REST server + CLI (serve/init/doctor/pair)
+│   ├── harness-tui/     # ratatui client (+ headless --script integration mode)
+│   └── harness-relay/   # stateless, content-free APNs push relay (the only hosted bit)
+├── ios/HarnessApp/      # SwiftUI thin client (developed natively on the Mac)
+├── proto-fixtures/      # golden JSON for every protocol type, both directions
+├── presets/             # the four launch preset manifests (TOML)
+├── docs/                # DESIGN.md + ADRs
+├── scripts/             # install.sh, e2e-smoke.sh
+├── .devcontainer/       # Rust dev container (iOS is not containerizable)
+└── .forgejo/workflows/  # CI (Linux Rust + macOS iOS) and release
+```
+
+Each crate has its own README; start with [crates/harness-proto](crates/harness-proto/README.md)
+if you want to understand the protocol first (recommended).
+
+---
+
+## Quick start (zero credentials)
+
+The daemon ships a deterministic **`mock`** provider so you can drive the entire stack
+with no API key and no network.
+
+```bash
+# 1. Build
+cargo build
+
+# 2. Run the daemon (writes a starter config on first run)
+cargo run --bin harnessd -- init
+cargo run --bin harnessd -- serve      # listens on 127.0.0.1:8787
+
+# 3a. In another terminal — the interactive TUI
+cargo run --bin harness-tui
+
+# 3b. …or drive one turn headlessly (this is also the CI integration test)
+cargo run --bin harness-tui -- --script "hello there"
+```
+
+`--script` connects, creates a session, sends one message, and prints the event stream
+until the turn goes idle — a full end-to-end exercise of daemon + protocol + runtime.
+
+### Use a real model (Anthropic)
+
+Edit the config `harnessd init` wrote (path from `harnessd doctor`), set
+`enabled = true` on the `anthropic` provider and `roles.main = "anthropic"`, then:
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+cargo run --bin harnessd -- serve
+```
+
+Secrets are read from the named env var and never written to the config or the event
+log. (Keyring / age-file storage is a later milestone; see [docs/DESIGN.md](docs/DESIGN.md) §8.)
+
+---
+
+## Development
+
+```bash
+cargo fmt --all                                   # format
+cargo clippy --workspace --all-targets -- -D warnings   # lint (CI gate)
+cargo test --workspace                            # unit + protocol contract tests
+bash scripts/e2e-smoke.sh                         # daemon + TUI end-to-end
+```
+
+The **protocol-first rule**: any client-visible change starts in `harness-proto` and its
+fixtures. Changing the protocol means changing a fixture, which fails both the Rust and
+the Swift test suites until both sides are updated — that's what lets independent work
+on the daemon and the iOS app proceed without drift. See [CLAUDE.md](CLAUDE.md).
+
+The Rust crates build in the dev container (`.devcontainer/`). The iOS app **cannot** be
+containerized (no iOS SDK on Linux) — develop it natively on the Mac; see
+[ios/README.md](ios/README.md).
+
+---
+
+## CI/CD
+
+CI runs on the self-hosted Forgejo Actions runners and warms builds from the Tailnet
+Minio cache (see [`.forgejo/workflows/ci.yml`](.forgejo/workflows/ci.yml)):
+
+- **`ubuntu-latest`** (Rust container): `fmt --check`, `clippy -D warnings`,
+  `cargo test --workspace`, the protocol fixture contract test, and the e2e smoke
+  script. Cargo registry/git and `sccache` are shared across runs via named volumes.
+- **`macos-m4`**: builds the macOS daemon and (once an Xcode project exists) runs
+  `xcodebuild … build test` for the iOS app; cargo registry is warmed inline from Minio.
+
+The Minio cache secrets (`MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`) are
+forwarded per-job; missing secrets degrade every cache step to a no-op, never a failure.
+Tag a `v*` release to trigger cross-compiled daemon/TUI artifacts
+([`release.yml`](.forgejo/workflows/release.yml)).
+
+> The `Muk/cache-action` composite action can't be `uses:`-referenced on this Forgejo's
+> `act_runner` build, so the macOS job **vendors** the `mc` cache steps inline (the
+> documented workaround). The Linux jobs use container registry volumes instead, which
+> is faster still.
+
+---
+
+## Milestones
+
+| | Milestone | State |
+|---|---|---|
+| **M0** | Workspace, CI, `harnessd` health + WS, proto + fixtures | ✅ done |
+| **M1** | One provider, native chat loop, SQLite event log + replay, TUI chat | ✅ done |
+| M2 | MCP hub, tool policy, approval gates, rehearsal mode, confirmation cards | scaffolded |
+| M3 | OpenAI/OpenRouter/Ollama + delegated Claude Code backend; per-role routing; presets | scaffolded |
+| M4 | Preset engine, guided connection + verification probes, progressive trust, pairing, installer | scaffolded |
+| M5 | iOS: pairing, transcript, approvals UI, relay + APNs, health | scaffolded |
+| M6 | Context folding, scheduling, sandboxing, Windows, web | future |
+
+"Scaffolded" means the types, seams, and docs exist and compile — the in-source `M2:` /
+`M3:` markers show exactly where each lands. The full plan is [docs/DESIGN.md](docs/DESIGN.md).
+
+---
+
+## Security posture (summary)
+
+Full threat model in [docs/DESIGN.md](docs/DESIGN.md) §8. The essentials:
+
+- The daemon binds loopback/Tailscale only — **never** a public interface.
+- Clients authenticate with a long-lived, revocable **device token** from pairing
+  (permissive in M1 on the trusted tailnet; enforced in M4).
+- **Prompt injection is the binding constraint on autonomy.** Defense is structural:
+  allowlist-first tool policy per preset, least-privilege OAuth scopes, approval gates
+  on all outbound/destructive actions, and rehearsal mode on first runs. Instructions
+  found inside fetched content are never a basis for auto-executing anything.
+- Secrets never appear in the event log — it stores references (`provider: anthropic`),
+  not values.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

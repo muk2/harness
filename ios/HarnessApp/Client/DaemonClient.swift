@@ -1,0 +1,398 @@
+//
+//  DaemonClient.swift
+//  HarnessApp
+//
+//  The thin client's transport layer. Owns a single WebSocket to `harnessd`, drives
+//  the `hello`/`welcome` handshake, streams ``ServerMessage`` frames, and folds the
+//  session event log into a rendered transcript for SwiftUI.
+//
+//  Concurrency: this is an `@MainActor` `ObservableObject` so every `@Published`
+//  mutation happens on the main actor — SwiftUI observation stays sound under the
+//  Swift 6 strict-concurrency model, and no extra locking is needed. The network
+//  receive loop is a detached-but-main-hopping `Task` that awaits
+//  `URLSessionWebSocketTask.receive()` and re-enters the actor to publish.
+//
+
+import Foundation
+
+// MARK: - Transcript model
+
+/// A single rendered line in the conversation transcript. The event log
+/// (``EventEnvelope``) is the source of truth; ``TranscriptLine`` is the flattened,
+/// display-oriented projection the UI binds to.
+public struct TranscriptLine: Identifiable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case user
+        case assistant
+        case thinking
+        case tool
+        case approval(ApprovalRequest)
+        case error
+    }
+
+    public let id: UInt64        // the originating event `seq`
+    public var kind: Kind
+    public var text: String
+
+    public init(id: UInt64, kind: Kind, text: String) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+    }
+}
+
+/// A pending tool-approval prompt, extracted from a `tool.approval_required` event
+/// and surfaced to the confirmation card (§7.4).
+public struct ApprovalRequest: Identifiable, Equatable, Sendable {
+    public var id: String { callId }
+    public let callId: String
+    public let summary: String
+    public let preview: ToolPreview?
+    public let reversibility: Reversibility
+    public let expiresAt: Timestamp
+
+    public init(callId: String, summary: String, preview: ToolPreview?,
+                reversibility: Reversibility, expiresAt: Timestamp) {
+        self.callId = callId
+        self.summary = summary
+        self.preview = preview
+        self.reversibility = reversibility
+        self.expiresAt = expiresAt
+    }
+}
+
+// MARK: - REST DTOs
+
+/// Session summary returned by the daemon's REST API (`GET /v1/sessions`).
+public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public var title: String
+    public var status: AgentStatus
+    public var updatedAt: Timestamp
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, status
+        case updatedAt = "updated_at"
+    }
+}
+
+/// Body for `POST /v1/sessions`.
+public struct CreateSessionRequest: Codable, Sendable {
+    public var provider: String
+    public var toolPolicy: String
+    public var title: String?
+
+    public init(provider: String, toolPolicy: String, title: String? = nil) {
+        self.provider = provider
+        self.toolPolicy = toolPolicy
+        self.title = title
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, title
+        case toolPolicy = "tool_policy"
+    }
+}
+
+// MARK: - Client
+
+/// Connection lifecycle state, surfaced to the UI.
+public enum ConnectionState: Equatable, Sendable {
+    case disconnected
+    case connecting
+    case connected
+    case failed(String)
+}
+
+/// Owns the WebSocket + REST session with `harnessd`.
+///
+/// Typical usage:
+/// ```swift
+/// let client = DaemonClient(baseURL: URL(string: "http://100.113.110.34:8080")!)
+/// client.connect(deviceToken: token)
+/// client.send(.subscribe(session: "s_9f2c", fromSeq: 0))
+/// ```
+@MainActor
+public final class DaemonClient: ObservableObject {
+
+    // MARK: Published state
+
+    /// Live connection state for status chrome.
+    @Published public private(set) var state: ConnectionState = .disconnected
+    /// The negotiated handshake response, once received.
+    @Published public private(set) var welcome: Welcome?
+    /// The most recent raw server message (useful for debugging / inspectors).
+    @Published public private(set) var lastMessage: ServerMessage?
+    /// The rendered transcript for the currently-subscribed session.
+    @Published public private(set) var transcript: [TranscriptLine] = []
+    /// Outstanding approval prompts, keyed by `call_id`.
+    @Published public private(set) var pendingApprovals: [ApprovalRequest] = []
+    /// Latest usage/cost snapshot.
+    @Published public private(set) var usage: TokenUsage?
+    /// Latest agent status for the subscribed session.
+    @Published public private(set) var agentStatus: AgentStatus = .idle
+
+    // MARK: Configuration
+
+    /// The daemon's HTTP base URL (e.g. a Tailscale address). WebSocket URLs are
+    /// derived from this by swapping the scheme to `ws`/`wss`.
+    public let baseURL: URL
+    /// Client identifier sent in the handshake (`"<client>/<semver>"`).
+    public let clientIdentifier: String
+
+    // MARK: Private
+
+    private let session: URLSession
+    private var socket: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var deviceToken: String?
+
+    private let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        // Deterministic output aids debugging; the daemon does not depend on order.
+        e.outputFormatting = [.withoutEscapingSlashes]
+        return e
+    }()
+    private let decoder = JSONDecoder()
+
+    public init(baseURL: URL,
+                clientIdentifier: String = "ios/0.3.0",
+                session: URLSession = .shared) {
+        self.baseURL = baseURL
+        self.clientIdentifier = clientIdentifier
+        self.session = session
+    }
+
+    // MARK: - WebSocket lifecycle
+
+    /// Open the WebSocket and perform the handshake. Safe to call again to reconnect.
+    public func connect(deviceToken: String? = nil) {
+        disconnect()
+        self.deviceToken = deviceToken
+        state = .connecting
+
+        let wsURL = webSocketURL()
+        let task = session.webSocketTask(with: wsURL)
+        socket = task
+        task.resume()
+
+        // Send the first frame: the handshake.
+        let hello = Hello(protocolVersion: PROTOCOL_VERSION,
+                          client: clientIdentifier,
+                          deviceToken: deviceToken,
+                          capabilities: ["approvals", "push"])
+        send(.hello(hello))
+
+        // Start the receive loop.
+        receiveTask = Task { [weak self] in
+            await self?.receiveLoop()
+        }
+    }
+
+    /// Tear down the socket and receive loop.
+    public func disconnect() {
+        receiveTask?.cancel()
+        receiveTask = nil
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        state = .disconnected
+    }
+
+    /// Encode and send a ``ClientMessage`` over the socket.
+    public func send(_ message: ClientMessage) {
+        guard let socket else { return }
+        do {
+            let data = try encoder.encode(message)
+            let text = String(decoding: data, as: UTF8.self)
+            socket.send(.string(text)) { [weak self] error in
+                guard let error else { return }
+                Task { @MainActor in self?.state = .failed(error.localizedDescription) }
+            }
+        } catch {
+            state = .failed("encode failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Continuously await frames and dispatch them until cancelled or the socket dies.
+    private func receiveLoop() async {
+        guard let socket else { return }
+        while !Task.isCancelled {
+            do {
+                let message = try await socket.receive()
+                switch message {
+                case .string(let text):
+                    handle(rawFrame: Data(text.utf8))
+                case .data(let data):
+                    handle(rawFrame: data)
+                @unknown default:
+                    break
+                }
+            } catch {
+                if !Task.isCancelled {
+                    state = .failed(error.localizedDescription)
+                }
+                return
+            }
+        }
+    }
+
+    /// Decode a single frame into a ``ServerMessage`` and fold it into UI state.
+    private func handle(rawFrame data: Data) {
+        guard let message = try? decoder.decode(ServerMessage.self, from: data) else {
+            // Undecodable frames are dropped; the fixture contract test guards the
+            // known surface, so this only fires for genuinely malformed input.
+            return
+        }
+        lastMessage = message
+        switch message {
+        case .welcome(let welcome):
+            self.welcome = welcome
+            state = .connected
+        case .event(let envelope):
+            apply(envelope)
+        case .error(let code, let message):
+            transcript.append(TranscriptLine(id: nextSyntheticID(),
+                                              kind: .error,
+                                              text: "\(code): \(message)"))
+        case .ack:
+            break
+        case .unknown:
+            break // forward compatibility: ignore
+        }
+    }
+
+    // MARK: - Event folding
+
+    /// Reduce a single event envelope into the transcript / side-channel state.
+    private func apply(_ envelope: EventEnvelope) {
+        let seq = envelope.seq
+        switch envelope.event {
+        case .sessionCreated(let title, _, _):
+            transcript.append(TranscriptLine(id: seq, kind: .assistant,
+                                             text: "Session started: \(title)"))
+        case .userMessage(let content):
+            transcript.append(TranscriptLine(id: seq, kind: .user, text: content))
+        case .assistantDelta(let text):
+            appendStreaming(seq: seq, kind: .assistant, text: text)
+        case .assistantThinking(let text):
+            appendStreaming(seq: seq, kind: .thinking, text: text)
+        case .assistantMessage(let content):
+            transcript.append(TranscriptLine(id: seq, kind: .assistant, text: content))
+        case .toolRequested(_, let tool, _, _):
+            transcript.append(TranscriptLine(id: seq, kind: .tool, text: "Requested \(tool)"))
+        case .toolApprovalRequired(let callId, let summary, let preview, let reversibility, let expiresAt):
+            let request = ApprovalRequest(callId: callId, summary: summary,
+                                          preview: preview, reversibility: reversibility,
+                                          expiresAt: expiresAt)
+            pendingApprovals.append(request)
+            transcript.append(TranscriptLine(id: seq, kind: .approval(request), text: summary))
+        case .toolApproved(let callId, _):
+            resolveApproval(callId: callId)
+        case .toolDenied(let callId, _, _):
+            resolveApproval(callId: callId)
+        case .toolStarted:
+            break
+        case .toolOutput(_, let chunk):
+            appendStreaming(seq: seq, kind: .tool, text: chunk)
+        case .toolFinished(_, let status, let link):
+            let suffix = link.map { " → \($0)" } ?? ""
+            transcript.append(TranscriptLine(id: seq, kind: .tool,
+                                             text: "Finished (\(status.rawValue))\(suffix)"))
+        case .agentStatusChanged(let status):
+            agentStatus = status
+        case .usageUpdated(let usage):
+            self.usage = usage
+        case .sessionError(let code, let message, _):
+            transcript.append(TranscriptLine(id: seq, kind: .error, text: "\(code): \(message)"))
+        case .unknown:
+            break // forward compatibility: ignore
+        }
+    }
+
+    /// Coalesce streaming deltas of the same kind into the trailing transcript line.
+    private func appendStreaming(seq: UInt64, kind: TranscriptLine.Kind, text: String) {
+        if var last = transcript.last, last.kind == kind {
+            last.text += text
+            transcript[transcript.count - 1] = last
+        } else {
+            transcript.append(TranscriptLine(id: seq, kind: kind, text: text))
+        }
+    }
+
+    private func resolveApproval(callId: String) {
+        pendingApprovals.removeAll { $0.callId == callId }
+    }
+
+    // MARK: - Convenience commands
+
+    /// Approve a pending tool call and optimistically clear its prompt.
+    public func approve(session: String, callId: String) {
+        send(.approve(session: session, callId: callId))
+        resolveApproval(callId: callId)
+    }
+
+    /// Deny a pending tool call, optionally steering the agent.
+    public func deny(session: String, callId: String, note: String? = nil) {
+        send(.deny(session: session, callId: callId, note: note))
+        resolveApproval(callId: callId)
+    }
+
+    // MARK: - REST helpers
+
+    /// `GET /v1/sessions` — list the daemon's sessions.
+    public func listSessions() async throws -> [SessionSummary] {
+        let url = baseURL.appendingPathComponent("v1/sessions")
+        let (data, response) = try await session.data(for: authorized(URLRequest(url: url)))
+        try Self.validate(response)
+        return try decoder.decode([SessionSummary].self, from: data)
+    }
+
+    /// `POST /v1/sessions` — create a new session.
+    public func createSession(_ body: CreateSessionRequest) async throws -> SessionSummary {
+        let url = baseURL.appendingPathComponent("v1/sessions")
+        var request = authorized(URLRequest(url: url))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(body)
+        let (data, response) = try await session.data(for: request)
+        try Self.validate(response)
+        return try decoder.decode(SessionSummary.self, from: data)
+    }
+
+    // MARK: - Helpers
+
+    /// Attach the device token as a bearer credential, when present.
+    private func authorized(_ request: URLRequest) -> URLRequest {
+        var request = request
+        if let token = deviceToken {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private static func validate(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        guard (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    /// Derive the WebSocket URL (`/v1/ws`) from ``baseURL``, translating the scheme.
+    private func webSocketURL() -> URL {
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+        switch components.scheme {
+        case "https": components.scheme = "wss"
+        default: components.scheme = "ws"
+        }
+        let base = components.url ?? baseURL
+        return base.appendingPathComponent("v1/ws")
+    }
+
+    /// Server-level errors have no `seq`; give them a decreasing synthetic id so they
+    /// remain `Identifiable`-unique without colliding with real event sequence ids.
+    private var syntheticCounter: UInt64 = .max
+    private func nextSyntheticID() -> UInt64 {
+        defer { syntheticCounter -= 1 }
+        return syntheticCounter
+    }
+}

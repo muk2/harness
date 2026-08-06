@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 6, "session": "s_9f2c", "ts": "2026-08-06T14:02:16Z", "event": { "type": "tool.requested", "call_id": "call_17", "tool": "github.create_pull_request", "args": { "title": "fix: timeout retry", "base": "main" }, "approval_class": "approve" } }

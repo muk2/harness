@@ -1,0 +1,26 @@
+# Email triage — read + draft ONLY. No send scope exists, so it cannot send email;
+# the user sends drafts from their own client. Prompt-injection defense is structural.
+
+[preset]
+id = "email-triage"
+name = "Email triage"
+description = "Reads unread mail, categorizes, and writes drafts. Never sends."
+
+[providers]
+main = "role:main"
+fast = "role:fast"
+
+[[services]]
+mcp = "gmail"
+scopes = ["gmail:read", "gmail:compose"]  # NO gmail:send — by design
+config_prompts = ["Which labels/inboxes should triage cover?"]
+
+[tool_policy]
+default = "forbid"
+"gmail.list_*"        = "auto"
+"gmail.get_*"         = "auto"
+"gmail.create_draft"  = "approve"    # drafts still show a preview card first
+# gmail.send_* intentionally absent -> forbidden by default
+
+[schedule]
+enabled = false

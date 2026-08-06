@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 10, "session": "s_9f2c", "ts": "2026-08-06T14:02:21Z", "event": { "type": "tool.started", "call_id": "call_17" } }

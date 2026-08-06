@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 14, "session": "s_9f2c", "ts": "2026-08-06T14:02:25Z", "event": { "type": "usage.updated", "usage": { "input_tokens": 1200, "output_tokens": 340, "est_cost_usd": 0.0123 } } }

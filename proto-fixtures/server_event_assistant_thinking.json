@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 4, "session": "s_9f2c", "ts": "2026-08-06T14:02:13Z", "event": { "type": "assistant.thinking", "text": "Let me check the inbox tool." } }

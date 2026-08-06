@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 12, "session": "s_9f2c", "ts": "2026-08-06T14:02:23Z", "event": { "type": "tool.finished", "call_id": "call_17", "status": "ok", "link": "http://100.113.110.34:3001/Muk/harness/pulls/1" } }

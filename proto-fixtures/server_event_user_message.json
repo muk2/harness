@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 2, "session": "s_9f2c", "ts": "2026-08-06T14:02:12Z", "event": { "type": "user.message", "content": "Summarize my unread email" } }
