@@ -13,8 +13,11 @@ cargo build --bin harnessd --bin harness-tui
 
 TMP="$(mktemp -d)"
 CONFIG="$TMP/harnessd.toml"
-PORT=8799
+# Pick a free ephemeral port so concurrent CI runs (e.g. main + develop on the same
+# self-hosted runner) never collide on a fixed port.
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 BASE="http://127.0.0.1:$PORT"
+echo "==> using port $PORT"
 
 cat > "$CONFIG" <<EOF
 user_name = "ci"
