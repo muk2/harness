@@ -104,9 +104,47 @@ pub enum Line {
     User(String),
     Assistant(String),
     Thinking(String),
-    Tool { summary: String, status: String },
+    /// A tool call (the command being run) with a status tag.
+    Tool {
+        summary: String,
+        status: String,
+    },
+    /// A line of tool output (command stdout/stderr, file contents, etc.) — the
+    /// "what it's actually running / debugging" view.
+    ToolOut(String),
     Error(String),
     System(String),
+}
+
+/// Turn a tool call into a readable one-line command for the transcript, so you can see
+/// the actual shell command / file op the agent runs (not opaque JSON).
+pub fn format_tool_call(tool: &str, args: &serde_json::Value) -> String {
+    let s = |k: &str| {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    match tool {
+        "shell.exec" => format!("$ {}", s("command")),
+        "fs.write" => format!(
+            "write {} ({} bytes)",
+            s("path"),
+            args.get("content")
+                .and_then(|v| v.as_str())
+                .map_or(0, str::len)
+        ),
+        "fs.read" => format!("read {}", s("path")),
+        _ => {
+            // Generic: compact args, truncated so a huge blob doesn't blow up the line.
+            let mut compact = serde_json::to_string(args).unwrap_or_default();
+            if compact.len() > 120 {
+                compact.truncate(117);
+                compact.push_str("...");
+            }
+            format!("{tool} {compact}")
+        }
+    }
 }
 
 /// A pending approval card (populated in M2 when tools land; the UI already renders it).
@@ -148,6 +186,10 @@ pub struct App {
     pub add_sel: usize,
     /// API-key buffer while in KeyEntry mode (rendered masked).
     pub key_buffer: String,
+    /// Spinner frame, advanced on tick while the agent is busy.
+    pub spinner: usize,
+    /// Whether the help overlay is showing.
+    pub show_help: bool,
 }
 
 impl App {
@@ -171,7 +213,14 @@ impl App {
             prov_mode: ProviderMode::List,
             add_sel: 0,
             key_buffer: String::new(),
+            spinner: 0,
+            show_help: false,
         }
+    }
+
+    /// Whether the agent is mid-turn (drives the spinner + a redraw on tick).
+    pub fn is_busy(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "waiting_approval")
     }
 
     /// The provider id of the active session (for the status bar).
@@ -274,9 +323,9 @@ impl App {
                 self.streaming = None;
                 self.transcript.push(Line::Assistant(content));
             }
-            Event::ToolRequested { tool, .. } => {
+            Event::ToolRequested { tool, args, .. } => {
                 self.transcript.push(Line::Tool {
-                    summary: format!("requested {tool}"),
+                    summary: format_tool_call(&tool, &args),
                     status: "requested".into(),
                 });
             }
@@ -292,11 +341,36 @@ impl App {
                     reversibility: format!("{reversibility:?}"),
                 });
             }
-            Event::ToolFinished {
-                call_id, status, ..
-            } => {
+            Event::ToolApproved { by, .. } => {
+                self.pending = None;
+                self.transcript
+                    .push(Line::System(format!("✓ approved (by {by})")));
+            }
+            Event::ToolDenied { by, note, .. } => {
+                self.pending = None;
+                let note = note.map(|n| format!(": {n}")).unwrap_or_default();
+                self.transcript
+                    .push(Line::System(format!("✗ denied (by {by}){note}")));
+            }
+            Event::ToolStarted { .. } => {
                 self.transcript.push(Line::Tool {
-                    summary: format!("finished {call_id}"),
+                    summary: "running…".into(),
+                    status: "running".into(),
+                });
+            }
+            Event::ToolOutput { chunk, .. } => {
+                // Stream command output into the transcript, one line per output line.
+                for line in chunk.lines() {
+                    self.transcript.push(Line::ToolOut(line.to_string()));
+                }
+            }
+            Event::ToolFinished { status, link, .. } => {
+                let mut summary = format!("{status:?}").to_lowercase();
+                if let Some(link) = link {
+                    summary.push_str(&format!(" · {link}"));
+                }
+                self.transcript.push(Line::Tool {
+                    summary,
                     status: format!("{status:?}"),
                 });
             }
@@ -547,6 +621,72 @@ mod tests {
         // The subscription template needs no key.
         app.add_sel = 0;
         assert!(!app.selected_template().unwrap().needs_key);
+    }
+
+    #[test]
+    fn tool_lifecycle_renders_command_and_output() {
+        let mut app = App::new(vec![]);
+        app.active_session = Some("s1".into());
+        // A shell command shows as `$ …`, output streams line-by-line, then a status.
+        app.on_server_message(env(
+            "s1",
+            Event::ToolRequested {
+                call_id: "c".into(),
+                tool: "shell.exec".into(),
+                args: serde_json::json!({ "command": "echo hi && ls" }),
+                approval_class: harness_proto::ApprovalClass::Approve,
+            },
+        ));
+        app.on_server_message(env(
+            "s1",
+            Event::ToolStarted {
+                call_id: "c".into(),
+            },
+        ));
+        app.on_server_message(env(
+            "s1",
+            Event::ToolOutput {
+                call_id: "c".into(),
+                chunk: "hi\nfile.txt\n".into(),
+            },
+        ));
+        app.on_server_message(env(
+            "s1",
+            Event::ToolFinished {
+                call_id: "c".into(),
+                status: harness_proto::ToolStatus::Ok,
+                link: None,
+            },
+        ));
+
+        let has = |pred: &dyn Fn(&Line) -> bool| app.transcript.iter().any(pred);
+        assert!(has(
+            &|l| matches!(l, Line::Tool { summary, .. } if summary == "$ echo hi && ls")
+        ));
+        assert!(has(&|l| matches!(l, Line::ToolOut(t) if t == "hi")));
+        assert!(has(&|l| matches!(l, Line::ToolOut(t) if t == "file.txt")));
+        assert!(has(
+            &|l| matches!(l, Line::Tool { status, .. } if status == "Ok")
+        ));
+    }
+
+    #[test]
+    fn format_tool_call_shapes() {
+        assert_eq!(
+            format_tool_call("shell.exec", &serde_json::json!({"command": "ls -la"})),
+            "$ ls -la"
+        );
+        assert_eq!(
+            format_tool_call(
+                "fs.write",
+                &serde_json::json!({"path": "a.txt", "content": "hello"})
+            ),
+            "write a.txt (5 bytes)"
+        );
+        assert!(
+            format_tool_call("github.create_pr", &serde_json::json!({"x": 1}))
+                .starts_with("github.create_pr")
+        );
     }
 
     #[test]

@@ -141,16 +141,29 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
 
     let mut terminal = ratatui::init();
     let mut keys = EventStream::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    // Fast spinner cadence while busy; we only actually redraw when something changed.
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
 
+    // Redraw only when state changed (a key, a server event, or a spinner tick while
+    // busy) — idle sessions cost ~no CPU and the UI stays snappy.
+    let mut dirty = true;
     while !app.should_quit {
-        terminal.draw(|f| ui::draw(f, &app))?;
+        if dirty {
+            terminal.draw(|f| ui::draw(f, &app))?;
+            dirty = false;
+        }
 
         tokio::select! {
-            _ = ticker.tick() => {}
+            _ = ticker.tick() => {
+                if app.is_busy() {
+                    app.spinner = app.spinner.wrapping_add(1);
+                    dirty = true;
+                }
+            }
             maybe_key = keys.next() => {
                 if let Some(Ok(CEvent::Key(key))) = maybe_key {
                     if key.kind == KeyEventKind::Press {
+                        dirty = true;
                         match handle_key(&mut app, key.code, key.modifiers) {
                             Some(Action::Send(cmd)) => { let _ = conn.outgoing.send(cmd); }
                             Some(Action::NewSession) => {
@@ -207,6 +220,7 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                 }
             }
             maybe_msg = conn.incoming.recv() => {
+                dirty = true;
                 match maybe_msg {
                     Some(msg) => { if let Some(cmd) = app.on_server_message(msg) { let _ = conn.outgoing.send(cmd); } }
                     None => { app.status = "disconnected".into(); }
@@ -227,6 +241,16 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
         || (code == KeyCode::Esc && app.screen == app::Screen::Chat && app.input.is_empty())
     {
         app.should_quit = true;
+        return None;
+    }
+
+    // Help overlay: `?` toggles it (when not typing); Esc closes it.
+    if app.show_help {
+        app.show_help = false;
+        return None;
+    }
+    if code == KeyCode::Char('?') && app.input.is_empty() {
+        app.show_help = true;
         return None;
     }
 

@@ -31,6 +31,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     if app.screen == Screen::Providers {
         draw_providers(f, app);
     }
+    if app.show_help {
+        draw_help(f);
+    }
 }
 
 /// The providers/settings screen (opencode-style): list, add-from-template, key entry.
@@ -197,9 +200,24 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
             ))),
-            TLine::Tool { summary, status } => lines.push(Line::from(Span::styled(
-                format!("tool  {summary} [{status}]"),
-                Style::default().fg(Color::Yellow),
+            TLine::Tool { summary, status } => {
+                let color = match status.as_str() {
+                    "Ok" | "ok" => Color::Green,
+                    "Failed" | "failed" => Color::Red,
+                    "running" => Color::Cyan,
+                    _ => Color::Yellow,
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "tool ",
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(summary.clone(), Style::default().fg(color)),
+                ]));
+            }
+            TLine::ToolOut(t) => lines.push(Line::from(Span::styled(
+                format!("   │ {t}"),
+                Style::default().fg(Color::DarkGray),
             ))),
             TLine::Error(t) => lines.push(Line::from(Span::styled(
                 format!("err  {t}"),
@@ -262,14 +280,59 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let provider = app.active_provider().unwrap_or("no provider");
-    // Surface the active provider + a hint that Ctrl-P manages them.
+    // A spinner while the agent is working makes latency legible.
+    let busy = if app.is_busy() {
+        format!("{} ", SPINNER[app.spinner % SPINNER.len()])
+    } else {
+        String::new()
+    };
     let text = format!(
-        " {} · model: {} · {} · ^P providers ",
+        " {busy}{} · model: {} · {} · ^P providers · ? help ",
         app.status, provider, app.usage
     );
     let para = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan));
+    f.render_widget(para, area);
+}
+
+/// Keybinding help overlay (toggled with `?`).
+fn draw_help(f: &mut Frame) {
+    let area = centered(56, 60, f.area());
+    f.render_widget(Clear, area);
+    let rows = [
+        ("Enter", "send message / open selected session"),
+        ("Ctrl-N", "new session"),
+        ("Ctrl-P", "providers & settings (add key / model)"),
+        ("Tab", "switch focus (sessions ↔ input)"),
+        ("↑ / ↓", "move selection"),
+        ("y / a / n", "approve / always-allow / deny a tool"),
+        ("p / x", "approve / deny a plan"),
+        ("?", "toggle this help"),
+        ("Ctrl-C", "quit"),
+    ];
+    let mut lines: Vec<Line> = rows
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(format!("  {k:<10}"), Style::default().fg(Color::Cyan)),
+                Span::raw(*d),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  press ? or Esc to close",
+        Style::default().fg(Color::DarkGray),
+    )));
+    let para = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(" keys "),
+    );
     f.render_widget(para, area);
 }
 
