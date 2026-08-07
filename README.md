@@ -232,6 +232,18 @@ harnessd doctor                       # confirms the CLI is on PATH
 harnessd serve
 ```
 
+> **Delegated-mode caveat (important):** in `claude_cli` / `codex_cli` mode the CLI runs
+> **its own** tools under its own permission system — the harness's approval cards do
+> **not** gate them, and because the harness invokes the CLI non-interactively the CLI
+> can't surface its own permission prompt, so a command may just not run. To let it
+> execute autonomously add e.g.
+> `extra_args = ["--permission-mode", "acceptEdits"]` (or, at your own risk,
+> `["--dangerously-skip-permissions"]`) to the provider. **To see the harness's own
+> approval cards + the tool/command debugging view, use a native provider** (Anthropic
+> API key, an OpenAI-compatible endpoint, or the `mock` provider's `/tool` hook) — those
+> route tool calls through the harness gate. Bridging the CLI's permission prompts into
+> the gate is [issue #4](http://100.113.110.34:3001/Muk/harness/issues/4).
+>
 > Policy notes: vendor terms prohibit third-party apps from using consumer OAuth tokens
 > directly or offering their login — which is exactly why this route only ever spawns the
 > *official* CLI you already run. Each CLI backend has a config kill-switch

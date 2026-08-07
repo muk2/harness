@@ -40,15 +40,23 @@ pub struct CliProvider {
     model: String,
     command: String,
     kind: CliKind,
+    extra_args: Vec<String>,
 }
 
 impl CliProvider {
-    pub fn new(id: ProviderId, model: String, command: String, kind: CliKind) -> Self {
+    pub fn new(
+        id: ProviderId,
+        model: String,
+        command: String,
+        kind: CliKind,
+        extra_args: Vec<String>,
+    ) -> Self {
         CliProvider {
             id,
             model,
             command,
             kind,
+            extra_args,
         }
     }
 
@@ -91,6 +99,7 @@ impl CliProvider {
             v.push("--model".into());
             v.push(self.model.clone());
         }
+        v.extend(self.extra_args.iter().cloned());
         v
     }
 }

@@ -528,7 +528,16 @@ impl Runtime {
         let provider = self.build_provider(&pconfig)?;
         let policy = self.session_policy(session);
         let rehearsal = !self.inner.graduated.lock().unwrap().contains(session);
-        let catalog = self.inner.tools.catalog();
+        // Only offer tools the policy would allow — never dangle a forbidden tool in
+        // front of the model (saves tokens, avoids guaranteed denials). Providers that
+        // don't do tools (delegated CLIs) ignore this list.
+        let catalog: Vec<_> = self
+            .inner
+            .tools
+            .catalog()
+            .into_iter()
+            .filter(|t| policy.classify(&t.name) != ApprovalClass::Forbid)
+            .collect();
 
         // Intra-turn message history: seeded from the persisted log, then extended with
         // the tool exchange as the loop runs.

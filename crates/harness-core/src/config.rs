@@ -123,6 +123,11 @@ pub struct ProviderConfig {
     /// the harness never handles the subscription token (design doc §3.2 family B).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Extra args passed to the CLI backend. Delegated mode runs the CLI's *own* tools
+    /// under your account; to let it run tools non-interactively add e.g.
+    /// `["--permission-mode", "acceptEdits"]` or `["--dangerously-skip-permissions"]`.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
     /// Kill-switch: a disabled provider is treated as absent (design doc §3 policy note).
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -184,6 +189,7 @@ impl Config {
                 api_key_env: None,
                 base_url: None,
                 command: None,
+                extra_args: Vec::new(),
                 enabled: true,
             }],
             roles: RoleMap {

@@ -67,7 +67,7 @@ impl OpenAiProvider {
                         json!({
                             "type": "function",
                             "function": {
-                                "name": t.name,
+                                "name": super::wire_tool_name(&t.name),
                                 "description": t.description,
                                 "parameters": t.input_schema,
                             }
@@ -95,7 +95,7 @@ fn render_message(m: &Message) -> Value {
                         json!({
                             "id": tc.id,
                             "type": "function",
-                            "function": { "name": tc.name, "arguments": tc.arguments }
+                            "function": { "name": super::wire_tool_name(&tc.name), "arguments": tc.arguments }
                         })
                     })
                     .collect();
@@ -242,11 +242,9 @@ impl SseParser {
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("call_{index}"));
-                            let name = func
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                            let name = super::unwire_tool_name(
+                                func.get("name").and_then(Value::as_str).unwrap_or(""),
+                            );
                             self.started.insert(index, id.clone());
                             out.push(ProviderEvent::ToolCallStart {
                                 id: id.clone(),

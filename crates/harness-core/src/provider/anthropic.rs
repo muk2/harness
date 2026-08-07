@@ -65,7 +65,7 @@ impl AnthropicProvider {
                     .iter()
                     .map(|t| {
                         json!({
-                            "name": t.name,
+                            "name": super::wire_tool_name(&t.name),
                             "description": t.description,
                             "input_schema": t.input_schema,
                         })
@@ -93,7 +93,7 @@ fn render_message(m: &super::Message) -> Value {
                     let input: Value =
                         serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
                     blocks.push(json!({
-                        "type": "tool_use", "id": tc.id, "name": tc.name, "input": input
+                        "type": "tool_use", "id": tc.id, "name": super::wire_tool_name(&tc.name), "input": input
                     }));
                 }
                 json!({ "role": "assistant", "content": blocks })
@@ -208,11 +208,9 @@ impl SseParser {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let name = block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
+                        let name = super::unwire_tool_name(
+                            block.get("name").and_then(Value::as_str).unwrap_or(""),
+                        );
                         self.tool_blocks.insert(index, id.clone());
                         out.push(ProviderEvent::ToolCallStart { id, name });
                     }
