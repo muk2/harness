@@ -181,13 +181,17 @@ pub trait Provider: Send + Sync {
     ) -> Result<BoxStream<'static, Result<ProviderEvent>>>;
 }
 
-/// Build a boxed [`Provider`] from its config entry, reading any API key from the
-/// configured env var. Returns [`CoreError::Provider`] if a required key is missing.
-pub fn build(cfg: &ProviderConfig) -> Result<Box<dyn Provider>> {
+/// Build a boxed [`Provider`] from its config entry. `api_key` (from the secret store)
+/// takes precedence over the configured `api_key_env`. Returns [`CoreError::Provider`]
+/// if a required key is missing.
+pub fn build(cfg: &ProviderConfig, api_key: Option<String>) -> Result<Box<dyn Provider>> {
     match cfg.kind {
         ProviderKind::Mock => Ok(Box::new(mock::MockProvider::new(cfg.id.clone()))),
         ProviderKind::Anthropic => {
-            let key = resolve_key(cfg)?;
+            let key = match api_key {
+                Some(k) => k,
+                None => resolve_key(cfg)?,
+            };
             Ok(Box::new(anthropic::AnthropicProvider::new(
                 cfg.id.clone(),
                 cfg.model.clone(),
@@ -198,7 +202,10 @@ pub fn build(cfg: &ProviderConfig) -> Result<Box<dyn Provider>> {
         ProviderKind::OpenAiCompatible => {
             // Key is optional: local endpoints (Ollama) need none. A configured
             // `api_key_env` that is unset is still an error (likely a misconfig).
-            let key = resolve_key_optional(cfg)?;
+            let key = match api_key {
+                Some(k) => Some(k),
+                None => resolve_key_optional(cfg)?,
+            };
             Ok(Box::new(openai::OpenAiProvider::new(
                 cfg.id.clone(),
                 cfg.model.clone(),

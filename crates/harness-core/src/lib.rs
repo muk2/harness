@@ -25,6 +25,7 @@ pub mod policy;
 pub mod preset;
 pub mod provider;
 pub mod runtime;
+pub mod secret;
 pub mod store;
 pub mod tool;
 

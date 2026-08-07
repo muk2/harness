@@ -81,6 +81,13 @@ struct Inner {
     tools: ToolHub,
     /// Preset manifests loaded from the config's presets dir (§7.1).
     presets: Vec<crate::preset::Preset>,
+    /// API keys entered at runtime (from the TUI provider screen), by provider id.
+    secrets: crate::secret::SecretStore,
+    /// Providers added/edited at runtime (from the TUI), overlaid on `config.providers`
+    /// by id. Persisted alongside the db so they survive restarts.
+    provider_overlay: Mutex<Vec<crate::config::ProviderConfig>>,
+    /// Where the overlay is persisted (`None` = in-memory, tests).
+    overlay_path: Option<std::path::PathBuf>,
     /// Pending approvals: call_id -> resolver + trust metadata.
     pending: Mutex<HashMap<String, PendingApproval>>,
     /// Pending plan approvals: plan_id -> resolver (batch approval, §7.4).
@@ -97,7 +104,30 @@ self-hosted harness. Be concise and direct. You may call tools; side-effectful t
 are gated by human approval — explain what you intend before acting.";
 
 impl Runtime {
+    /// In-memory runtime (no on-disk secrets/overlay). Used by tests.
     pub fn new(store: Store, config: Config) -> Self {
+        Self::build(store, config, crate::secret::SecretStore::in_memory(), None)
+    }
+
+    /// Persisted runtime: secrets in `<state_dir>/auth.json` and the provider overlay in
+    /// `<state_dir>/providers.json`, so provider setup from a client survives restarts.
+    pub fn with_state_dir(store: Store, config: Config, state_dir: &std::path::Path) -> Self {
+        let _ = std::fs::create_dir_all(state_dir);
+        let secrets = crate::secret::SecretStore::open(state_dir.join("auth.json"));
+        Self::build(
+            store,
+            config,
+            secrets,
+            Some(state_dir.join("providers.json")),
+        )
+    }
+
+    fn build(
+        store: Store,
+        config: Config,
+        secrets: crate::secret::SecretStore,
+        overlay_path: Option<std::path::PathBuf>,
+    ) -> Self {
         let (bus, _) = tokio::sync::broadcast::channel(1024);
         // Sandbox the built-in tools to the configured workspace.
         let workspace = config.workspace.clone();
@@ -109,6 +139,13 @@ impl Runtime {
         // Load preset manifests (best-effort: a bad/missing dir just means none).
         let presets = crate::preset::Preset::load_dir(&config.presets_dir).unwrap_or_default();
 
+        // Load any persisted provider overlay.
+        let overlay: Vec<crate::config::ProviderConfig> = overlay_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+
         Runtime {
             inner: Arc::new(Inner {
                 store,
@@ -116,6 +153,9 @@ impl Runtime {
                 bus,
                 tools,
                 presets,
+                secrets,
+                provider_overlay: Mutex::new(overlay),
+                overlay_path,
                 pending: Mutex::new(HashMap::new()),
                 pending_plans: Mutex::new(HashMap::new()),
                 graduated: Mutex::new(HashSet::new()),
@@ -202,17 +242,107 @@ impl Runtime {
 
     fn resolve_provider_id(&self, requested: Option<&str>) -> Result<String> {
         if let Some(id) = requested {
-            self.inner
-                .config
-                .provider(id)
-                .map(|p| p.id.clone())
+            self.find_provider(id)
+                .map(|p| p.id)
                 .ok_or_else(|| CoreError::UnknownProvider(id.to_string()))
         } else {
-            self.inner
-                .config
-                .provider_for_role("main")
-                .map(|p| p.id.clone())
+            self.provider_for_role("main")
+                .map(|p| p.id)
                 .ok_or_else(|| CoreError::Provider("no enabled provider configured".into()))
+        }
+    }
+
+    // ── Provider management (config + runtime overlay + secret store) ─────────
+
+    /// All enabled providers: config entries plus runtime-added ones (overlay wins on id).
+    pub fn all_providers(&self) -> Vec<crate::config::ProviderConfig> {
+        let overlay = self.inner.provider_overlay.lock().unwrap();
+        let mut merged: Vec<crate::config::ProviderConfig> = self.inner.config.providers.clone();
+        for p in overlay.iter() {
+            if let Some(existing) = merged.iter_mut().find(|c| c.id == p.id) {
+                *existing = p.clone();
+            } else {
+                merged.push(p.clone());
+            }
+        }
+        merged.retain(|p| p.enabled);
+        merged
+    }
+
+    /// Look up a provider by id across config + overlay.
+    pub fn find_provider(&self, id: &str) -> Option<crate::config::ProviderConfig> {
+        self.all_providers().into_iter().find(|p| p.id == id)
+    }
+
+    /// The provider mapped to a role (`main`/`fast`), falling back to the first enabled.
+    fn provider_for_role(&self, role: &str) -> Option<crate::config::ProviderConfig> {
+        let providers = self.all_providers();
+        let id = match role {
+            "fast" => self.inner.config.roles.fast.as_deref(),
+            _ => self.inner.config.roles.main.as_deref(),
+        };
+        id.and_then(|id| providers.iter().find(|p| p.id == id).cloned())
+            .or_else(|| providers.first().cloned())
+    }
+
+    /// The API key to use for a provider: the secret store wins over `api_key_env`.
+    fn key_for(&self, cfg: &crate::config::ProviderConfig) -> Option<String> {
+        self.inner.secrets.get(&cfg.id).or_else(|| {
+            cfg.api_key_env
+                .as_deref()
+                .and_then(|var| std::env::var(var).ok())
+        })
+    }
+
+    /// Build a live provider for a config, supplying the resolved key.
+    fn build_provider(
+        &self,
+        cfg: &crate::config::ProviderConfig,
+    ) -> Result<Box<dyn provider::Provider>> {
+        let key = self.key_for(cfg);
+        provider::build(cfg, key)
+    }
+
+    /// Add or update a provider in the runtime overlay (persisted). Used by the TUI
+    /// provider screen. If `api_key` is given it's stored in the secret store.
+    pub fn add_or_update_provider(
+        &self,
+        cfg: crate::config::ProviderConfig,
+        api_key: Option<String>,
+    ) -> Result<()> {
+        if let Some(k) = api_key {
+            if !k.is_empty() {
+                self.inner.secrets.set(&cfg.id, &k)?;
+            }
+        }
+        {
+            let mut overlay = self.inner.provider_overlay.lock().unwrap();
+            if let Some(existing) = overlay.iter_mut().find(|c| c.id == cfg.id) {
+                *existing = cfg;
+            } else {
+                overlay.push(cfg);
+            }
+            if let Some(path) = &self.inner.overlay_path {
+                if let Ok(json) = serde_json::to_string_pretty(&*overlay) {
+                    let _ = std::fs::write(path, json);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Store just an API key for an existing provider id.
+    pub fn set_provider_key(&self, provider_id: &str, key: &str) -> Result<()> {
+        self.inner.secrets.set(provider_id, key)
+    }
+
+    /// Whether a provider has a usable credential (stored key, env key, or none needed).
+    pub fn provider_has_key(&self, cfg: &crate::config::ProviderConfig) -> bool {
+        use crate::config::ProviderKind::*;
+        match cfg.kind {
+            Mock | ClaudeCli | CodexCli => true, // no API key needed
+            OpenAiCompatible => self.key_for(cfg).is_some() || cfg.base_url.is_some(),
+            Anthropic => self.key_for(cfg).is_some(),
         }
     }
 
@@ -241,10 +371,7 @@ impl Runtime {
             .into_iter()
             .find(|s| s.id == session)
             .ok_or_else(|| CoreError::UnknownSession(session.to_string()))?;
-        self.inner
-            .config
-            .provider(&summary.provider)
-            .cloned()
+        self.find_provider(&summary.provider)
             .ok_or_else(|| CoreError::UnknownProvider(summary.provider))
     }
 
@@ -350,7 +477,7 @@ impl Runtime {
     /// through the approval gate, until the model ends its turn (or a cap/cancel).
     async fn run_turn(&self, session: &str, cancel: &AtomicBool) -> Result<()> {
         let pconfig = self.session_provider(session)?;
-        let provider = provider::build(&pconfig)?;
+        let provider = self.build_provider(&pconfig)?;
         let policy = self.session_policy(session);
         let rehearsal = !self.inner.graduated.lock().unwrap().contains(session);
         let catalog = self.inner.tools.catalog();
@@ -894,12 +1021,9 @@ impl Runtime {
 
     /// Ensure every configured provider can be built (used by `doctor` / health).
     pub fn validate_providers(&self) -> Vec<(String, Result<()>)> {
-        self.inner
-            .config
-            .providers
+        self.all_providers()
             .iter()
-            .filter(|p| p.enabled)
-            .map(|p| (p.id.clone(), provider::build(p).map(|_| ())))
+            .map(|p| (p.id.clone(), self.build_provider(p).map(|_| ())))
             .collect()
     }
 }

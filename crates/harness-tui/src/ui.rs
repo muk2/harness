@@ -1,6 +1,6 @@
 //! Rendering: turns [`App`] state into a ratatui frame. Pure view; no state changes.
 
-use crate::app::{App, Focus, Line as TLine};
+use crate::app::{App, Focus, Line as TLine, ProviderMode, Screen};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
@@ -27,6 +27,101 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(card) = &app.pending {
         draw_approval(f, card);
     }
+    // The providers/settings screen renders as a centered overlay on top.
+    if app.screen == Screen::Providers {
+        draw_providers(f, app);
+    }
+}
+
+/// The providers/settings screen (opencode-style): list, add-from-template, key entry.
+fn draw_providers(f: &mut Frame, app: &App) {
+    let area = centered(70, 70, f.area());
+    f.render_widget(Clear, area);
+
+    let (title, lines): (&str, Vec<Line>) = match app.prov_mode {
+        ProviderMode::List => {
+            let mut lines: Vec<Line> = Vec::new();
+            if app.providers.is_empty() {
+                lines.push(Line::from("No providers yet."));
+            }
+            for (i, p) in app.providers.iter().enumerate() {
+                let sel = i == app.prov_sel;
+                let marker = if sel { "› " } else { "  " };
+                let active = if p.is_main { " ★" } else { "" };
+                let key = if p.has_key {
+                    "✓ ready"
+                } else {
+                    "⚠ needs key"
+                };
+                let style = if sel {
+                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker}{}{active}   {} · {}", p.id, p.model, key),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "[Enter] use   [n] add provider   [Esc] back",
+                Style::default().fg(Color::Cyan),
+            )));
+            ("providers", lines)
+        }
+        ProviderMode::AddMenu => {
+            let mut lines: Vec<Line> = Vec::new();
+            for (i, t) in crate::app::provider_templates().iter().enumerate() {
+                let sel = i == app.add_sel;
+                let marker = if sel { "› " } else { "  " };
+                let style = if sel {
+                    Style::default().fg(Color::Black).bg(Color::Cyan)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker}{}", t.label),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "[Enter] choose   [Esc] back",
+                Style::default().fg(Color::Cyan),
+            )));
+            ("add a provider", lines)
+        }
+        ProviderMode::KeyEntry => {
+            let t = app.selected_template();
+            let name = t.as_ref().map(|t| t.label).unwrap_or("provider");
+            let masked = "•".repeat(app.key_buffer.chars().count());
+            (
+                "enter API key",
+                vec![
+                    Line::from(format!("Paste the API key for {name}:")),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!("  {masked}▌"),
+                        Style::default().fg(Color::Yellow),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "[Enter] save & use   [Esc] back",
+                        Style::default().fg(Color::Cyan),
+                    )),
+                ],
+            )
+        }
+    };
+
+    let para = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Magenta))
+            .title(format!(" {title} ")),
+    );
+    f.render_widget(para, area);
 }
 
 fn draw_sessions(f: &mut Frame, app: &App, area: Rect) {
@@ -168,7 +263,12 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let text = format!(" {} · {} ", app.status, app.usage);
+    let provider = app.active_provider().unwrap_or("no provider");
+    // Surface the active provider + a hint that Ctrl-P manages them.
+    let text = format!(
+        " {} · model: {} · {} · ^P providers ",
+        app.status, provider, app.usage
+    );
     let para = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan));
     f.render_widget(para, area);
 }

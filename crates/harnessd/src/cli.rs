@@ -100,7 +100,12 @@ fn build_runtime(config_path: &std::path::Path) -> anyhow::Result<(Config, Runti
         std::fs::create_dir_all(parent).ok();
     }
     let store = Store::open(&db).with_context(|| format!("opening db at {}", db.display()))?;
-    let runtime = Runtime::new(store, config.clone());
+    // Persist secrets (auth.json) + the provider overlay (providers.json) next to the db.
+    let state_dir = db
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let runtime = Runtime::with_state_dir(store, config.clone(), &state_dir);
     Ok((config, runtime))
 }
 
