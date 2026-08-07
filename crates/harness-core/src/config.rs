@@ -53,6 +53,10 @@ pub struct ServerConfig {
     /// SQLite database path. Relative paths resolve against the config dir.
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
+    /// When true, every client must present a valid paired device token (§8). Default
+    /// false: trust the loopback/Tailscale boundary until pairing is set up.
+    #[serde(default)]
+    pub require_pairing: bool,
 }
 
 fn default_bind() -> String {
@@ -67,6 +71,7 @@ impl Default for ServerConfig {
         Self {
             bind: default_bind(),
             db_path: default_db_path(),
+            require_pairing: false,
         }
     }
 }

@@ -7,6 +7,7 @@
 //! Also the home of the CLI (`harnessd init | pair | doctor | serve`), so operability
 //! is a set of commands rather than a README (design doc §9).
 
+mod auth;
 mod cli;
 mod paths;
 mod rest;

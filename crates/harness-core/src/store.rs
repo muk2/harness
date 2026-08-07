@@ -83,6 +83,20 @@ impl Store {
                 created_at  TEXT NOT NULL,
                 PRIMARY KEY (tool, scope)
             );
+
+            -- Paired devices (design doc §8). Only the SHA-256 *hash* of a device token
+            -- is stored, never the token itself; revocation deletes the row.
+            CREATE TABLE IF NOT EXISTS devices (
+                token_hash  TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                created_at  TEXT NOT NULL
+            );
+
+            -- One-time pairing codes (5-min TTL). Only the code's hash is stored.
+            CREATE TABLE IF NOT EXISTS pairing_codes (
+                code_hash   TEXT PRIMARY KEY,
+                expires_at  TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(Store {
@@ -273,6 +287,74 @@ impl Store {
         )?;
         Ok(n > 0)
     }
+
+    // ── Devices & pairing (§8) ────────────────────────────────────────────────
+
+    /// Register a paired device by the hash of its token.
+    pub fn add_device(&self, token_hash: &str, name: &str) -> Result<()> {
+        let now = Self::now();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO devices (token_hash, name, created_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![token_hash, name, now],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a device token hash is registered (used by the WS auth check).
+    pub fn device_hash_exists(&self, token_hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE token_hash = ?1",
+            [token_hash],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// List paired devices (name, created_at).
+    pub fn list_devices(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name, created_at FROM devices ORDER BY created_at")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Revoke a device by name. Returns how many rows were removed.
+    pub fn revoke_device(&self, name: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM devices WHERE name = ?1", [name])?)
+    }
+
+    /// Store a one-time pairing code (by hash) with an expiry timestamp.
+    pub fn add_pairing_code(&self, code_hash: &str, expires_at: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at) VALUES (?1, ?2)",
+            rusqlite::params![code_hash, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Consume a pairing code: succeeds once if it exists and `now` < expiry. Deletes
+    /// the row regardless so a code can never be used twice.
+    pub fn consume_pairing_code(&self, code_hash: &str, now: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let expires: rusqlite::Result<String> = conn.query_row(
+            "SELECT expires_at FROM pairing_codes WHERE code_hash = ?1",
+            [code_hash],
+            |r| r.get(0),
+        );
+        conn.execute(
+            "DELETE FROM pairing_codes WHERE code_hash = ?1",
+            [code_hash],
+        )?;
+        match expires {
+            Ok(exp) => Ok(now < exp.as_str()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// A trust grant row, for `trust list`.
@@ -338,6 +420,37 @@ mod tests {
         let tail = store.events_since("s_1", 1).unwrap();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].seq, 2);
+    }
+
+    #[test]
+    fn devices_and_pairing_codes() {
+        let store = Store::open_in_memory().unwrap();
+        // Device register / exists / revoke.
+        store.add_device("hash_a", "phone").unwrap();
+        assert!(store.device_hash_exists("hash_a").unwrap());
+        assert!(!store.device_hash_exists("hash_b").unwrap());
+        assert_eq!(store.list_devices().unwrap().len(), 1);
+        assert_eq!(store.revoke_device("phone").unwrap(), 1);
+        assert!(!store.device_hash_exists("hash_a").unwrap());
+
+        // Pairing code: valid before expiry, single-use, expired rejected.
+        store
+            .add_pairing_code("code1", "2999-01-01T00:00:00Z")
+            .unwrap();
+        assert!(store
+            .consume_pairing_code("code1", "2026-01-01T00:00:00Z")
+            .unwrap());
+        // Second use fails (consumed).
+        assert!(!store
+            .consume_pairing_code("code1", "2026-01-01T00:00:00Z")
+            .unwrap());
+
+        store
+            .add_pairing_code("code2", "2000-01-01T00:00:00Z")
+            .unwrap();
+        assert!(!store
+            .consume_pairing_code("code2", "2026-01-01T00:00:00Z")
+            .unwrap());
     }
 
     #[test]

@@ -34,8 +34,11 @@ enum Command {
     Init,
     /// Environment/permissions/network checklist as a command.
     Doctor,
-    /// Print a pairing code + QR for a new client (scaffolded; §8).
+    /// Mint a one-time pairing code for a new client (§8).
     Pair,
+    /// List or revoke paired devices (§8).
+    #[command(subcommand)]
+    Devices(DevicesCmd),
     /// Inspect or revoke progressive-trust grants (§7.3).
     #[command(subcommand)]
     Trust(TrustCmd),
@@ -54,6 +57,15 @@ enum TrustCmd {
     Revoke { tool: String, scope: String },
 }
 
+/// `harnessd devices list | revoke <name>`.
+#[derive(Subcommand)]
+enum DevicesCmd {
+    /// List paired devices.
+    List,
+    /// Revoke a paired device by name.
+    Revoke { name: String },
+}
+
 impl Cli {
     pub async fn run(self) -> anyhow::Result<()> {
         let config_path = self
@@ -64,7 +76,8 @@ impl Cli {
             Command::Serve => serve(config_path).await,
             Command::Init => init(config_path),
             Command::Doctor => doctor(config_path),
-            Command::Pair => pair(),
+            Command::Pair => pair(config_path),
+            Command::Devices(cmd) => devices(config_path, cmd),
             Command::Trust(cmd) => trust(config_path, cmd),
             Command::Update => update(),
             Command::Version => {
@@ -179,10 +192,56 @@ fn update() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn pair() -> anyhow::Result<()> {
-    println!("Pairing (device tokens + QR) lands in M4 — see design doc §8.");
-    println!("On the same machine the TUI connects without pairing.");
+/// `harnessd pair` — mint a one-time pairing code (5-min TTL) into the shared DB. A
+/// client completes the handshake against the running daemon's `/v1/pair/complete`.
+fn pair(config_path: PathBuf) -> anyhow::Result<()> {
+    use time::format_description::well_known::Rfc3339;
+    let (config, runtime) = build_runtime(&config_path)?;
+    let code = crate::auth::generate_code();
+    let expires = (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+        .format(&Rfc3339)
+        .unwrap_or_default();
+    runtime
+        .store()
+        .add_pairing_code(&crate::auth::hash(&code), &expires)?;
+
+    println!("Pairing code: {code}   (valid 5 minutes)");
+    println!("On the new device, complete pairing against the running daemon:");
+    println!(
+        "  curl -X POST http://{}/v1/pair/complete -H 'content-type: application/json' \\",
+        config.server.bind
+    );
+    println!("       -d '{{\"code\":\"{code}\",\"device_name\":\"my-phone\"}}'");
+    println!("The response contains a device_token to store on the client.");
+    if !config.server.require_pairing {
+        println!("\nNote: require_pairing is false, so clients connect without a token today.");
+        println!("Set `require_pairing = true` under [server] to enforce device tokens.");
+    }
     Ok(())
+}
+
+/// `harnessd devices list | revoke <name>`.
+fn devices(config_path: PathBuf, cmd: DevicesCmd) -> anyhow::Result<()> {
+    let (_config, runtime) = build_runtime(&config_path)?;
+    match cmd {
+        DevicesCmd::List => {
+            let devs = runtime.store().list_devices()?;
+            if devs.is_empty() {
+                println!("No paired devices. Run `harnessd pair` to add one.");
+            } else {
+                println!("{:<24} paired_at", "NAME");
+                for (name, at) in devs {
+                    println!("{name:<24} {at}");
+                }
+            }
+            Ok(())
+        }
+        DevicesCmd::Revoke { name } => {
+            let n = runtime.store().revoke_device(&name)?;
+            println!("revoked {n} device(s) named '{name}'");
+            Ok(())
+        }
+    }
 }
 
 /// `harnessd trust list | revoke` — review/revoke progressive-trust grants (§7.3).
