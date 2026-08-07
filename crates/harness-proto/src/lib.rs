@@ -43,6 +43,12 @@ pub type Timestamp = String;
 /// higher `seq` and then tails live.
 pub type Seq = u64;
 
+/// `skip_serializing_if` helper so an omitted `false` bool matches older fixtures.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 // ---------------------------------------------------------------------------
 // Handshake
 // ---------------------------------------------------------------------------
@@ -259,10 +265,53 @@ pub enum Event {
         recoverable: bool,
     },
 
+    /// A trust grant changed — "always allow this tool on this scope" (or a revoke),
+    /// recorded so it's reviewable/auditable (design doc §7.3, progressive trust).
+    #[serde(rename = "trust.updated")]
+    TrustUpdated {
+        /// Namespaced tool the grant applies to (e.g. `github.create_branch`).
+        tool: String,
+        /// Scope the grant is bound to (e.g. a repo, a path, or `*`). Trust never
+        /// generalizes across scopes.
+        scope: String,
+        /// The class the tool now resolves to on this scope (`auto` = always allow,
+        /// `forbid` = revoked).
+        class: ApprovalClass,
+        /// Device that made the change.
+        by: String,
+    },
+
+    /// The agent proposed a plan up front — an ordered list of intended actions the
+    /// user can approve once (batch approval, §7.4).
+    #[serde(rename = "plan.proposed")]
+    PlanProposed {
+        plan_id: String,
+        steps: Vec<PlanStep>,
+    },
+
+    /// A proposed plan was approved or denied.
+    #[serde(rename = "plan.resolved")]
+    PlanResolved {
+        plan_id: String,
+        approved: bool,
+        by: String,
+    },
+
     /// Any event type this client does not understand. Present so older clients
     /// tolerate newer daemons. Never constructed intentionally.
     #[serde(other)]
     Unknown,
+}
+
+/// One step in a proposed plan (design doc §5.2 `plan.proposed`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanStep {
+    /// Namespaced tool the step will call.
+    pub tool: String,
+    /// Plain-language description of the step.
+    pub summary: String,
+    /// How this step is gated when the plan runs.
+    pub approval_class: ApprovalClass,
 }
 
 /// Outcome of a tool execution.
@@ -302,12 +351,26 @@ pub enum ClientMessage {
     Unsubscribe { session: String },
     /// Send a user message into a session, starting/continuing the agent loop.
     SendMessage { session: String, content: String },
-    /// Approve a pending tool call.
-    Approve { session: String, call_id: String },
+    /// Approve a pending tool call. Set `always` to also record a trust grant for this
+    /// tool on the call's scope, so future matching calls auto-approve (§7.3).
+    Approve {
+        session: String,
+        call_id: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        always: bool,
+    },
     /// Deny a pending tool call, optionally steering the agent.
     Deny {
         session: String,
         call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Resolve a proposed plan (batch approval, §7.4).
+    ResolvePlan {
+        session: String,
+        plan_id: String,
+        approve: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
@@ -357,6 +420,9 @@ impl Event {
             Event::AgentStatusChanged { .. } => "agent.status",
             Event::UsageUpdated { .. } => "usage.updated",
             Event::SessionError { .. } => "session.error",
+            Event::TrustUpdated { .. } => "trust.updated",
+            Event::PlanProposed { .. } => "plan.proposed",
+            Event::PlanResolved { .. } => "plan.resolved",
             Event::Unknown => "unknown",
         }
     }

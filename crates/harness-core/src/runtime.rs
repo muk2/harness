@@ -46,6 +46,26 @@ enum Decision {
     },
 }
 
+/// A tool call blocked on a human, plus the metadata `approve(always=true)` needs to
+/// record a trust grant for the right tool + scope.
+struct PendingApproval {
+    tx: oneshot::Sender<Decision>,
+    tool: String,
+    scope: String,
+}
+
+/// Derive the trust *scope* for a call from its arguments. Trust is bound per-scope so
+/// approving `create_branch` on `muk/harness` grants nothing on another repo (§7.3).
+/// Falls back to `"*"` (the whole tool) when no scoping argument is present.
+fn derive_scope(_tool: &str, args: &serde_json::Value) -> String {
+    for key in ["repo", "repository", "path", "cwd", "host", "url"] {
+        if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
+            return format!("{key}:{v}");
+        }
+    }
+    "*".to_string()
+}
+
 /// Shared, cloneable handle to the running agent system.
 #[derive(Clone)]
 pub struct Runtime {
@@ -59,8 +79,10 @@ struct Inner {
     bus: tokio::sync::broadcast::Sender<EventEnvelope>,
     /// The aggregated tool catalog (built-ins in M2; MCP sources later).
     tools: ToolHub,
-    /// Pending approvals: call_id -> resolver. Filled while a turn blocks on a human.
-    pending: Mutex<HashMap<String, oneshot::Sender<Decision>>>,
+    /// Pending approvals: call_id -> resolver + trust metadata.
+    pending: Mutex<HashMap<String, PendingApproval>>,
+    /// Pending plan approvals: plan_id -> resolver (batch approval, §7.4).
+    pending_plans: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// Sessions that have completed at least one turn (graduated out of rehearsal §7.3).
     graduated: Mutex<HashSet<String>>,
     /// Per-session cancellation flags for `cancel_turn`.
@@ -89,6 +111,7 @@ impl Runtime {
                 bus,
                 tools,
                 pending: Mutex::new(HashMap::new()),
+                pending_plans: Mutex::new(HashMap::new()),
                 graduated: Mutex::new(HashSet::new()),
                 cancel: Mutex::new(HashMap::new()),
             }),
@@ -188,6 +211,13 @@ impl Runtime {
     pub async fn handle_user_message(&self, session: &str, content: &str) -> Result<()> {
         if !self.inner.store.session_exists(session)? {
             return Err(CoreError::UnknownSession(session.to_string()));
+        }
+
+        // Deterministic plan-card hook for tests/demos: `/plan <path>` proposes a
+        // one-step read plan, then (if approved) runs it. Exercises batch approval
+        // end-to-end without a planning-capable provider.
+        if let Some(rest) = content.strip_prefix("/plan") {
+            return self.run_plan_demo(session, rest.trim()).await;
         }
 
         // Fresh cancellation flag for this turn.
@@ -374,7 +404,16 @@ impl Runtime {
     ) -> Result<String> {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
-        let class = policy.effective_class(&call.name, rehearsal);
+        let scope = derive_scope(&call.name, &args);
+
+        // Progressive trust: a standing grant on this (tool, scope) overrides the policy
+        // class — `auto` skips the prompt, `forbid` is a revoke (§7.3).
+        let trust = self.inner.store.find_trust(&call.name, &scope)?;
+        let class = match trust {
+            Some(ApprovalClass::Auto) => ApprovalClass::Auto,
+            Some(ApprovalClass::Forbid) => ApprovalClass::Forbid,
+            _ => policy.effective_class(&call.name, rehearsal),
+        };
 
         self.emit(
             session,
@@ -402,8 +441,21 @@ impl Runtime {
                     call.name
                 ));
             }
-            ApprovalClass::Auto | ApprovalClass::Notify => Decision::Approved,
-            ApprovalClass::Approve => self.await_approval(session, call, &args).await?,
+            ApprovalClass::Auto => {
+                // Auto from a trust grant is worth surfacing so the transcript shows why.
+                if trust == Some(ApprovalClass::Auto) {
+                    self.emit(
+                        session,
+                        Event::ToolApproved {
+                            call_id: call.id.clone(),
+                            by: "trust".into(),
+                        },
+                    )?;
+                }
+                Decision::Approved
+            }
+            ApprovalClass::Notify => Decision::Approved,
+            ApprovalClass::Approve => self.await_approval(session, call, &scope, &args).await?,
         };
 
         if let Decision::Denied { note } = decision {
@@ -446,6 +498,7 @@ impl Runtime {
         &self,
         session: &str,
         call: &ToolCall,
+        scope: &str,
         args: &serde_json::Value,
     ) -> Result<Decision> {
         let spec = self.inner.tools.spec(&call.name);
@@ -461,11 +514,14 @@ impl Runtime {
             .unwrap_or_default();
 
         let (tx, rx) = oneshot::channel::<Decision>();
-        self.inner
-            .pending
-            .lock()
-            .unwrap()
-            .insert(call.id.clone(), tx);
+        self.inner.pending.lock().unwrap().insert(
+            call.id.clone(),
+            PendingApproval {
+                tx,
+                tool: call.name.clone(),
+                scope: scope.to_string(),
+            },
+        );
 
         self.emit(
             session,
@@ -520,11 +576,26 @@ impl Runtime {
     }
 
     /// Approve a pending tool call (WS `approve` command). Emits `tool.approved` and
-    /// unblocks the waiting turn.
-    pub fn approve(&self, session: &str, call_id: &str, by: &str) -> Result<()> {
-        let tx = self.inner.pending.lock().unwrap().remove(call_id);
-        match tx {
-            Some(tx) => {
+    /// unblocks the waiting turn. If `always`, also records a trust grant for this
+    /// tool on the call's scope so future matching calls auto-approve (§7.3).
+    pub fn approve(&self, session: &str, call_id: &str, by: &str, always: bool) -> Result<()> {
+        let pending = self.inner.pending.lock().unwrap().remove(call_id);
+        match pending {
+            Some(p) => {
+                if always {
+                    self.inner
+                        .store
+                        .grant_trust(&p.tool, &p.scope, ApprovalClass::Auto, by)?;
+                    self.emit(
+                        session,
+                        Event::TrustUpdated {
+                            tool: p.tool.clone(),
+                            scope: p.scope.clone(),
+                            class: ApprovalClass::Auto,
+                            by: by.to_string(),
+                        },
+                    )?;
+                }
                 self.emit(
                     session,
                     Event::ToolApproved {
@@ -532,7 +603,7 @@ impl Runtime {
                         by: by.to_string(),
                     },
                 )?;
-                let _ = tx.send(Decision::Approved);
+                let _ = p.tx.send(Decision::Approved);
                 Ok(())
             }
             None => Err(CoreError::Provider(format!(
@@ -543,9 +614,9 @@ impl Runtime {
 
     /// Deny a pending tool call, optionally with a steering note fed back to the agent.
     pub fn deny(&self, session: &str, call_id: &str, by: &str, note: Option<String>) -> Result<()> {
-        let tx = self.inner.pending.lock().unwrap().remove(call_id);
-        match tx {
-            Some(tx) => {
+        let pending = self.inner.pending.lock().unwrap().remove(call_id);
+        match pending {
+            Some(p) => {
                 self.emit(
                     session,
                     Event::ToolDenied {
@@ -554,7 +625,7 @@ impl Runtime {
                         note: note.clone(),
                     },
                 )?;
-                let _ = tx.send(Decision::Denied { note });
+                let _ = p.tx.send(Decision::Denied { note });
                 Ok(())
             }
             None => Err(CoreError::Provider(format!(
@@ -569,14 +640,163 @@ impl Runtime {
         if let Some(flag) = self.inner.cancel.lock().unwrap().get(session) {
             flag.store(true, Ordering::Relaxed);
         }
-        // Resolve any pending approvals for this session as denied so the turn unwinds.
+        // Resolve any pending approvals as denied so the turn unwinds.
         let pending_ids: Vec<String> = self.inner.pending.lock().unwrap().keys().cloned().collect();
         for id in pending_ids {
-            if let Some(tx) = self.inner.pending.lock().unwrap().remove(&id) {
-                let _ = tx.send(Decision::Denied { note: None });
+            if let Some(p) = self.inner.pending.lock().unwrap().remove(&id) {
+                let _ = p.tx.send(Decision::Denied { note: None });
+            }
+        }
+        // And resolve any pending plans as denied.
+        let plan_ids: Vec<String> = self
+            .inner
+            .pending_plans
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for id in plan_ids {
+            if let Some(tx) = self.inner.pending_plans.lock().unwrap().remove(&id) {
+                let _ = tx.send(false);
             }
         }
         Ok(())
+    }
+
+    /// Deterministic plan demo: propose a one-step `fs.read` plan and, if the user
+    /// approves the plan, run the step (auto class → no per-step re-prompt). Proves the
+    /// propose → resolve → batch-execute path.
+    async fn run_plan_demo(&self, session: &str, path: &str) -> Result<()> {
+        let path = if path.is_empty() { "plan.txt" } else { path };
+        self.emit(
+            session,
+            Event::UserMessage {
+                content: format!("/plan {path}"),
+            },
+        )?;
+        self.emit(
+            session,
+            Event::AgentStatusChanged {
+                status: AgentStatus::Running,
+            },
+        )?;
+
+        let plan_id = format!("plan_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let steps = vec![harness_proto::PlanStep {
+            tool: "fs.read".into(),
+            summary: format!("Read {path}"),
+            approval_class: ApprovalClass::Auto,
+        }];
+        let approved = self.propose_plan(session, &plan_id, steps).await?;
+
+        if approved {
+            let call = ToolCall {
+                id: format!("{plan_id}_step1"),
+                name: "fs.read".into(),
+                arguments: serde_json::json!({ "path": path }).to_string(),
+            };
+            let policy = self.session_policy(session);
+            let result = self.dispatch_tool(session, &call, &policy, false).await?;
+            self.emit(
+                session,
+                Event::AssistantMessage {
+                    content: format!("Plan complete. Read result: {}", result.trim()),
+                },
+            )?;
+        } else {
+            self.emit(
+                session,
+                Event::AssistantMessage {
+                    content: "Plan denied; nothing was run.".into(),
+                },
+            )?;
+        }
+        self.emit(
+            session,
+            Event::AgentStatusChanged {
+                status: AgentStatus::Idle,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Propose a plan and block until the user resolves it (batch approval, §7.4).
+    /// Returns whether the plan was approved.
+    async fn propose_plan(
+        &self,
+        session: &str,
+        plan_id: &str,
+        steps: Vec<harness_proto::PlanStep>,
+    ) -> Result<bool> {
+        let (tx, rx) = oneshot::channel::<bool>();
+        self.inner
+            .pending_plans
+            .lock()
+            .unwrap()
+            .insert(plan_id.to_string(), tx);
+        self.emit(
+            session,
+            Event::PlanProposed {
+                plan_id: plan_id.to_string(),
+                steps,
+            },
+        )?;
+        self.emit(
+            session,
+            Event::AgentStatusChanged {
+                status: AgentStatus::WaitingApproval,
+            },
+        )?;
+        let approved = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(APPROVAL_TTL_SECS as u64), rx)
+                .await,
+            Ok(Ok(true))
+        );
+        self.emit(
+            session,
+            Event::AgentStatusChanged {
+                status: AgentStatus::Running,
+            },
+        )?;
+        Ok(approved)
+    }
+
+    /// Resolve a proposed plan (WS `resolve_plan` command).
+    pub fn resolve_plan(
+        &self,
+        session: &str,
+        plan_id: &str,
+        approve: bool,
+        by: &str,
+        _note: Option<String>,
+    ) -> Result<()> {
+        let tx = self.inner.pending_plans.lock().unwrap().remove(plan_id);
+        match tx {
+            Some(tx) => {
+                self.emit(
+                    session,
+                    Event::PlanResolved {
+                        plan_id: plan_id.to_string(),
+                        approved: approve,
+                        by: by.to_string(),
+                    },
+                )?;
+                let _ = tx.send(approve);
+                Ok(())
+            }
+            None => Err(CoreError::Provider(format!("no pending plan `{plan_id}`"))),
+        }
+    }
+
+    /// List all trust grants (for `harnessd trust list`).
+    pub fn list_trust(&self) -> Result<Vec<crate::store::TrustGrant>> {
+        self.inner.store.list_trust()
+    }
+
+    /// Revoke a trust grant (for `harnessd trust revoke`).
+    pub fn revoke_trust(&self, tool: &str, scope: &str) -> Result<bool> {
+        self.inner.store.revoke_trust(tool, scope)
     }
 
     /// Ensure every configured provider can be built (used by `doctor` / health).
@@ -652,7 +872,7 @@ mod tests {
         for _ in 0..200 {
             if let Ok(env) = rx.try_recv() {
                 if let Event::ToolApprovalRequired { call_id, .. } = &env.event {
-                    rt.approve(&session, call_id, "test-device").unwrap();
+                    rt.approve(&session, call_id, "test-device", false).unwrap();
                     approved = true;
                     break;
                 }
@@ -725,5 +945,102 @@ mod tests {
             "denied tool must not start"
         );
         assert!(!rt.config().workspace.join("nope.txt").exists());
+    }
+
+    /// Approving with `always` records a trust grant; the next matching call auto-runs.
+    #[tokio::test]
+    async fn approve_always_grants_trust_and_auto_approves_next_time() {
+        let rt = test_runtime();
+        let session = rt.create_session("Trust test", None).unwrap();
+        rt.inner.graduated.lock().unwrap().insert(session.clone());
+        let _ = std::fs::create_dir_all(&rt.config().workspace);
+
+        // First call: approve with always=true.
+        let msg = r#"/tool fs.write {"path":"trusted.txt","content":"one"}"#;
+        let (rt2, s2) = (rt.clone(), session.clone());
+        let turn = tokio::spawn(async move { rt2.handle_user_message(&s2, msg).await });
+        let mut rx = rt.subscribe();
+        for _ in 0..200 {
+            if let Ok(env) = rx.try_recv() {
+                if let Event::ToolApprovalRequired { call_id, .. } = &env.event {
+                    rt.approve(&session, call_id, "dev", true).unwrap();
+                    break;
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        turn.await.unwrap().unwrap();
+
+        // A trust grant now exists for fs.write on this path scope.
+        let scope = super::derive_scope("fs.write", &serde_json::json!({"path":"trusted.txt"}));
+        assert_eq!(
+            rt.store().find_trust("fs.write", &scope).unwrap(),
+            Some(harness_proto::ApprovalClass::Auto)
+        );
+
+        // Second identical call: must NOT emit an approval request (auto-approved).
+        rt.handle_user_message(
+            &session,
+            r#"/tool fs.write {"path":"trusted.txt","content":"two"}"#,
+        )
+        .await
+        .unwrap();
+
+        // Only one approval request across both turns.
+        let approvals = rt
+            .store()
+            .events_since(&session, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event.type_tag() == "tool.approval_required")
+            .count();
+        assert_eq!(approvals, 1, "second call should be auto-approved by trust");
+        assert_eq!(
+            std::fs::read_to_string(rt.config().workspace.join("trusted.txt")).unwrap(),
+            "two"
+        );
+    }
+
+    /// A proposed plan is approved once, then its step runs.
+    #[tokio::test]
+    async fn plan_proposed_and_approved_runs_step() {
+        let rt = test_runtime();
+        let session = rt.create_session("Plan test", None).unwrap();
+        rt.inner.graduated.lock().unwrap().insert(session.clone());
+        let _ = std::fs::create_dir_all(&rt.config().workspace);
+        std::fs::write(rt.config().workspace.join("plan.txt"), "planned content").unwrap();
+
+        let (rt2, s2) = (rt.clone(), session.clone());
+        let turn =
+            tokio::spawn(async move { rt2.handle_user_message(&s2, "/plan plan.txt").await });
+
+        let mut rx = rt.subscribe();
+        for _ in 0..200 {
+            if let Ok(env) = rx.try_recv() {
+                if let Event::PlanProposed { plan_id, .. } = &env.event {
+                    rt.resolve_plan(&session, plan_id, true, "dev", None)
+                        .unwrap();
+                    break;
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        turn.await.unwrap().unwrap();
+
+        let kinds: Vec<_> = rt
+            .store()
+            .events_since(&session, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.type_tag())
+            .collect();
+        assert!(kinds.contains(&"plan.proposed"));
+        assert!(kinds.contains(&"plan.resolved"));
+        assert!(
+            kinds.contains(&"tool.finished"),
+            "approved plan step should run"
+        );
     }
 }

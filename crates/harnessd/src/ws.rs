@@ -196,8 +196,15 @@ async fn handle_client_msg(
 
         // Approval gate commands (M2). The resulting tool.approved / tool.denied
         // events reach subscribed clients over the bus.
-        ClientMessage::Approve { session, call_id } => {
-            let ok = st.runtime.approve(&session, &call_id, device).is_ok();
+        ClientMessage::Approve {
+            session,
+            call_id,
+            always,
+        } => {
+            let ok = st
+                .runtime
+                .approve(&session, &call_id, device, always)
+                .is_ok();
             send(sink, &ServerMessage::Ack { ok }).await?;
         }
         ClientMessage::Deny {
@@ -210,6 +217,18 @@ async fn handle_client_msg(
         }
         ClientMessage::CancelTurn { session } => {
             let ok = st.runtime.cancel_turn(&session).is_ok();
+            send(sink, &ServerMessage::Ack { ok }).await?;
+        }
+        ClientMessage::ResolvePlan {
+            session,
+            plan_id,
+            approve,
+            note,
+        } => {
+            let ok = st
+                .runtime
+                .resolve_plan(&session, &plan_id, approve, device, note)
+                .is_ok();
             send(sink, &ServerMessage::Ack { ok }).await?;
         }
     }
