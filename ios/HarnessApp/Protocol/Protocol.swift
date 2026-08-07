@@ -259,6 +259,9 @@ public enum Event: Codable, Equatable, Sendable {
     case agentStatusChanged(status: AgentStatus)
     case usageUpdated(usage: TokenUsage)
     case sessionError(code: String, message: String, recoverable: Bool)
+    case trustUpdated(tool: String, scope: String, `class`: ApprovalClass, by: String)
+    case planProposed(planId: String, steps: [PlanStep])
+    case planResolved(planId: String, approved: Bool, by: String)
     /// Any event type this client does not understand. Never constructed intentionally.
     case unknown
 
@@ -280,6 +283,9 @@ public enum Event: Codable, Equatable, Sendable {
         case .agentStatusChanged: return "agent.status"
         case .usageUpdated: return "usage.updated"
         case .sessionError: return "session.error"
+        case .trustUpdated: return "trust.updated"
+        case .planProposed: return "plan.proposed"
+        case .planResolved: return "plan.resolved"
         case .unknown: return "unknown"
         }
     }
@@ -295,6 +301,9 @@ public enum Event: Codable, Equatable, Sendable {
         case summary, preview, reversibility
         case expiresAt = "expires_at"
         case by, note, chunk, status, link, usage, code, message, recoverable
+        case scope, `class`
+        case planId = "plan_id"
+        case steps, approved
     }
 
     public init(from decoder: Decoder) throws {
@@ -356,6 +365,21 @@ public enum Event: Codable, Equatable, Sendable {
                 code: try c.decode(String.self, forKey: .code),
                 message: try c.decode(String.self, forKey: .message),
                 recoverable: try c.decode(Bool.self, forKey: .recoverable))
+        case "trust.updated":
+            self = .trustUpdated(
+                tool: try c.decode(String.self, forKey: .tool),
+                scope: try c.decode(String.self, forKey: .scope),
+                class: try c.decode(ApprovalClass.self, forKey: .class),
+                by: try c.decode(String.self, forKey: .by))
+        case "plan.proposed":
+            self = .planProposed(
+                planId: try c.decode(String.self, forKey: .planId),
+                steps: try c.decode([PlanStep].self, forKey: .steps))
+        case "plan.resolved":
+            self = .planResolved(
+                planId: try c.decode(String.self, forKey: .planId),
+                approved: try c.decode(Bool.self, forKey: .approved),
+                by: try c.decode(String.self, forKey: .by))
         default:
             // Forward compatibility: tolerate unknown event types.
             self = .unknown
@@ -413,9 +437,39 @@ public enum Event: Codable, Equatable, Sendable {
             try c.encode(code, forKey: .code)
             try c.encode(message, forKey: .message)
             try c.encode(recoverable, forKey: .recoverable)
+        case .trustUpdated(let tool, let scope, let cls, let by):
+            try c.encode(tool, forKey: .tool)
+            try c.encode(scope, forKey: .scope)
+            try c.encode(cls, forKey: .class)
+            try c.encode(by, forKey: .by)
+        case .planProposed(let planId, let steps):
+            try c.encode(planId, forKey: .planId)
+            try c.encode(steps, forKey: .steps)
+        case .planResolved(let planId, let approved, let by):
+            try c.encode(planId, forKey: .planId)
+            try c.encode(approved, forKey: .approved)
+            try c.encode(by, forKey: .by)
         case .unknown:
             break // only the `type` tag is emitted; never round-tripped from a fixture.
         }
+    }
+}
+
+/// One step in a proposed plan (mirrors `harness_proto::PlanStep`).
+public struct PlanStep: Codable, Equatable, Sendable {
+    public var tool: String
+    public var summary: String
+    public var approvalClass: ApprovalClass
+
+    private enum CodingKeys: String, CodingKey {
+        case tool, summary
+        case approvalClass = "approval_class"
+    }
+
+    public init(tool: String, summary: String, approvalClass: ApprovalClass) {
+        self.tool = tool
+        self.summary = summary
+        self.approvalClass = approvalClass
     }
 }
 
@@ -449,12 +503,14 @@ public enum ClientMessage: Codable, Equatable, Sendable {
     case unsubscribe(session: String)
     /// Send a user message into a session, starting/continuing the agent loop.
     case sendMessage(session: String, content: String)
-    /// Approve a pending tool call.
-    case approve(session: String, callId: String)
+    /// Approve a pending tool call. `always` also records a trust grant.
+    case approve(session: String, callId: String, always: Bool)
     /// Deny a pending tool call, optionally steering the agent.
     case deny(session: String, callId: String, note: String?)
     /// Cancel the in-flight turn.
     case cancelTurn(session: String)
+    /// Resolve a proposed plan (batch approval).
+    case resolvePlan(session: String, planId: String, approve: Bool, note: String?)
 
     private enum CodingKeys: String, CodingKey {
         case type, session
@@ -462,6 +518,9 @@ public enum ClientMessage: Codable, Equatable, Sendable {
         case content
         case callId = "call_id"
         case note
+        case always
+        case planId = "plan_id"
+        case approve
     }
 
     public init(from decoder: Decoder) throws {
@@ -484,7 +543,8 @@ public enum ClientMessage: Codable, Equatable, Sendable {
         case "approve":
             self = .approve(
                 session: try c.decode(String.self, forKey: .session),
-                callId: try c.decode(String.self, forKey: .callId))
+                callId: try c.decode(String.self, forKey: .callId),
+                always: try c.decodeIfPresent(Bool.self, forKey: .always) ?? false)
         case "deny":
             self = .deny(
                 session: try c.decode(String.self, forKey: .session),
@@ -492,6 +552,12 @@ public enum ClientMessage: Codable, Equatable, Sendable {
                 note: try c.decodeIfPresent(String.self, forKey: .note))
         case "cancel_turn":
             self = .cancelTurn(session: try c.decode(String.self, forKey: .session))
+        case "resolve_plan":
+            self = .resolvePlan(
+                session: try c.decode(String.self, forKey: .session),
+                planId: try c.decode(String.self, forKey: .planId),
+                approve: try c.decode(Bool.self, forKey: .approve),
+                note: try c.decodeIfPresent(String.self, forKey: .note))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type, in: c,
@@ -516,10 +582,11 @@ public enum ClientMessage: Codable, Equatable, Sendable {
             try c.encode("send_message", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(content, forKey: .content)
-        case .approve(let session, let callId):
+        case .approve(let session, let callId, let always):
             try c.encode("approve", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(callId, forKey: .callId)
+            if always { try c.encode(always, forKey: .always) } // omit when false (matches serde)
         case .deny(let session, let callId, let note):
             try c.encode("deny", forKey: .type)
             try c.encode(session, forKey: .session)
@@ -528,6 +595,12 @@ public enum ClientMessage: Codable, Equatable, Sendable {
         case .cancelTurn(let session):
             try c.encode("cancel_turn", forKey: .type)
             try c.encode(session, forKey: .session)
+        case .resolvePlan(let session, let planId, let approve, let note):
+            try c.encode("resolve_plan", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(planId, forKey: .planId)
+            try c.encode(approve, forKey: .approve)
+            try c.encodeIfPresent(note, forKey: .note)
         }
     }
 }

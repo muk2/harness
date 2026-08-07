@@ -10,7 +10,7 @@
 //! if contention ever shows up — the public API here would not change.
 
 use crate::error::Result;
-use harness_proto::{Event, EventEnvelope, Seq};
+use harness_proto::{ApprovalClass, Event, EventEnvelope, Seq};
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -72,6 +72,17 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session, seq);
+
+            -- Progressive-trust grants (design doc §7.3): "always allow this tool on
+            -- this scope". Keyed by (tool, scope) so trust never generalizes.
+            CREATE TABLE IF NOT EXISTS trust (
+                tool        TEXT NOT NULL,
+                scope       TEXT NOT NULL,
+                class       TEXT NOT NULL,
+                granted_by  TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (tool, scope)
+            );
             "#,
         )?;
         Ok(Store {
@@ -198,6 +209,98 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    // ── Progressive trust (§7.3) ──────────────────────────────────────────────
+
+    /// Record (or replace) a trust grant for a tool on a scope.
+    pub fn grant_trust(
+        &self,
+        tool: &str,
+        scope: &str,
+        class: ApprovalClass,
+        by: &str,
+    ) -> Result<()> {
+        let now = Self::now();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO trust (tool, scope, class, granted_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(tool, scope) DO UPDATE SET class=excluded.class, granted_by=excluded.granted_by, created_at=excluded.created_at",
+            rusqlite::params![tool, scope, class_to_str(class), by, now],
+        )?;
+        Ok(())
+    }
+
+    /// The trusted class for a tool on a scope, if a grant exists.
+    pub fn find_trust(&self, tool: &str, scope: &str) -> Result<Option<ApprovalClass>> {
+        let conn = self.conn.lock().unwrap();
+        let row: rusqlite::Result<String> = conn.query_row(
+            "SELECT class FROM trust WHERE tool = ?1 AND scope = ?2",
+            rusqlite::params![tool, scope],
+            |r| r.get(0),
+        );
+        match row {
+            Ok(s) => Ok(class_from_str(&s)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// All trust grants, for `trust list`.
+    pub fn list_trust(&self) -> Result<Vec<TrustGrant>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT tool, scope, class, granted_by, created_at FROM trust ORDER BY tool, scope",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TrustGrant {
+                tool: row.get(0)?,
+                scope: row.get(1)?,
+                class: row.get::<_, String>(2)?,
+                granted_by: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Revoke a grant. Returns whether a row was removed.
+    pub fn revoke_trust(&self, tool: &str, scope: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM trust WHERE tool = ?1 AND scope = ?2",
+            rusqlite::params![tool, scope],
+        )?;
+        Ok(n > 0)
+    }
+}
+
+/// A trust grant row, for `trust list`.
+#[derive(Debug, Clone)]
+pub struct TrustGrant {
+    pub tool: String,
+    pub scope: String,
+    pub class: String,
+    pub granted_by: String,
+    pub created_at: String,
+}
+
+fn class_to_str(c: ApprovalClass) -> &'static str {
+    match c {
+        ApprovalClass::Auto => "auto",
+        ApprovalClass::Notify => "notify",
+        ApprovalClass::Approve => "approve",
+        ApprovalClass::Forbid => "forbid",
+    }
+}
+
+fn class_from_str(s: &str) -> Option<ApprovalClass> {
+    match s {
+        "auto" => Some(ApprovalClass::Auto),
+        "notify" => Some(ApprovalClass::Notify),
+        "approve" => Some(ApprovalClass::Approve),
+        "forbid" => Some(ApprovalClass::Forbid),
+        _ => None,
     }
 }
 

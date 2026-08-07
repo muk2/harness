@@ -36,8 +36,20 @@ enum Command {
     Doctor,
     /// Print a pairing code + QR for a new client (scaffolded; §8).
     Pair,
+    /// Inspect or revoke progressive-trust grants (§7.3).
+    #[command(subcommand)]
+    Trust(TrustCmd),
     /// Print version and protocol info.
     Version,
+}
+
+/// `harnessd trust list | revoke <tool> <scope>`.
+#[derive(Subcommand)]
+enum TrustCmd {
+    /// List all "always allow" grants.
+    List,
+    /// Revoke the grant for a tool on a scope.
+    Revoke { tool: String, scope: String },
 }
 
 impl Cli {
@@ -51,6 +63,7 @@ impl Cli {
             Command::Init => init(config_path),
             Command::Doctor => doctor(config_path),
             Command::Pair => pair(),
+            Command::Trust(cmd) => trust(config_path, cmd),
             Command::Version => {
                 println!(
                     "harnessd/{}  protocol {}",
@@ -137,6 +150,36 @@ fn pair() -> anyhow::Result<()> {
     println!("Pairing (device tokens + QR) lands in M4 — see design doc §8.");
     println!("On the same machine the TUI connects without pairing.");
     Ok(())
+}
+
+/// `harnessd trust list | revoke` — review/revoke progressive-trust grants (§7.3).
+fn trust(config_path: PathBuf, cmd: TrustCmd) -> anyhow::Result<()> {
+    let (_config, runtime) = build_runtime(&config_path)?;
+    match cmd {
+        TrustCmd::List => {
+            let grants = runtime.list_trust()?;
+            if grants.is_empty() {
+                println!("No trust grants. Approve a tool with \"always allow\" to add one.");
+            } else {
+                println!("{:<28} {:<24} {:<8} granted_by", "TOOL", "SCOPE", "CLASS");
+                for g in grants {
+                    println!(
+                        "{:<28} {:<24} {:<8} {}",
+                        g.tool, g.scope, g.class, g.granted_by
+                    );
+                }
+            }
+            Ok(())
+        }
+        TrustCmd::Revoke { tool, scope } => {
+            if runtime.revoke_trust(&tool, &scope)? {
+                println!("revoked trust: {tool} on {scope}");
+            } else {
+                println!("no grant found for {tool} on {scope}");
+            }
+            Ok(())
+        }
+    }
 }
 
 const STARTER_CONFIG: &str = r#"# harnessd configuration

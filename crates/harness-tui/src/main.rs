@@ -143,11 +143,21 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Client
         return None;
     }
 
-    // Pending approval intercepts y/n.
+    // Pending approval intercepts y/n/a (a = approve + always allow this tool/scope).
     if app.pending.is_some() {
         match code {
-            KeyCode::Char('y') => return app.resolve_pending(true),
-            KeyCode::Char('n') => return app.resolve_pending(false),
+            KeyCode::Char('y') => return app.resolve_pending(true, false),
+            KeyCode::Char('a') => return app.resolve_pending(true, true),
+            KeyCode::Char('n') => return app.resolve_pending(false, false),
+            _ => {}
+        }
+    }
+
+    // Pending plan intercepts p/x (approve/deny the whole plan).
+    if app.pending_plan.is_some() {
+        match code {
+            KeyCode::Char('p') => return app.resolve_plan(true),
+            KeyCode::Char('x') => return app.resolve_plan(false),
             _ => {}
         }
     }

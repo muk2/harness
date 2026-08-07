@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 20, "session": "s_9f2c", "ts": "2026-08-06T14:03:00Z", "event": { "type": "trust.updated", "tool": "github.create_branch", "scope": "muk/harness", "class": "auto", "by": "iphone-muk" } }

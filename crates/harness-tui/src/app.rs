@@ -44,6 +44,8 @@ pub struct App {
     pub status: String,
     pub usage: String,
     pub pending: Option<ApprovalCard>,
+    /// Id of a proposed plan awaiting the user's batch approval, if any.
+    pub pending_plan: Option<String>,
     pub should_quit: bool,
 }
 
@@ -60,6 +62,7 @@ impl App {
             status: "idle".into(),
             usage: String::new(),
             pending: None,
+            pending_plan: None,
             should_quit: false,
         }
     }
@@ -154,6 +157,29 @@ impl App {
                 self.transcript
                     .push(Line::Error(format!("{code}: {message}")));
             }
+            Event::TrustUpdated {
+                tool, scope, class, ..
+            } => {
+                self.transcript.push(Line::System(format!(
+                    "trust: {tool} on {scope} → {class:?}"
+                )));
+            }
+            Event::PlanProposed { plan_id, steps } => {
+                self.transcript.push(Line::System(format!(
+                    "plan {plan_id}: {} step(s) proposed (approve with `p`)",
+                    steps.len()
+                )));
+                self.pending_plan = Some(plan_id);
+            }
+            Event::PlanResolved {
+                plan_id, approved, ..
+            } => {
+                self.pending_plan = None;
+                self.transcript.push(Line::System(format!(
+                    "plan {plan_id} {}",
+                    if approved { "approved" } else { "denied" }
+                )));
+            }
             _ => {}
         }
     }
@@ -193,14 +219,16 @@ impl App {
         Some(ClientMessage::SendMessage { session, content })
     }
 
-    /// Resolve a pending approval.
-    pub fn resolve_pending(&mut self, approve: bool) -> Option<ClientMessage> {
+    /// Resolve a pending approval. `always` records a trust grant so future matching
+    /// calls auto-approve (progressive trust, §7.3).
+    pub fn resolve_pending(&mut self, approve: bool, always: bool) -> Option<ClientMessage> {
         let card = self.pending.take()?;
         let session = self.active_session.clone()?;
         Some(if approve {
             ClientMessage::Approve {
                 session,
                 call_id: card.call_id,
+                always,
             }
         } else {
             ClientMessage::Deny {
@@ -208,6 +236,18 @@ impl App {
                 call_id: card.call_id,
                 note: None,
             }
+        })
+    }
+
+    /// Resolve a proposed plan (batch approval, §7.4).
+    pub fn resolve_plan(&mut self, approve: bool) -> Option<ClientMessage> {
+        let plan_id = self.pending_plan.take()?;
+        let session = self.active_session.clone()?;
+        Some(ClientMessage::ResolvePlan {
+            session,
+            plan_id,
+            approve,
+            note: None,
         })
     }
 }
