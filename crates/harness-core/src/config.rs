@@ -27,6 +27,14 @@ pub struct Config {
     /// Relative paths resolve against the config dir.
     #[serde(default = "default_workspace")]
     pub workspace: PathBuf,
+    /// Directory of preset manifests (`*.toml`). Defaults to `presets` next to the
+    /// binary / config; user copies live in the config dir.
+    #[serde(default = "default_presets_dir")]
+    pub presets_dir: PathBuf,
+}
+
+fn default_presets_dir() -> PathBuf {
+    PathBuf::from("presets")
 }
 
 fn default_user_name() -> String {
@@ -142,6 +150,7 @@ impl Config {
             },
             user_name: default_user_name(),
             workspace: std::env::temp_dir().join("harness-workspace"),
+            presets_dir: default_presets_dir(),
         }
     }
 

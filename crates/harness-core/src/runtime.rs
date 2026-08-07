@@ -79,6 +79,8 @@ struct Inner {
     bus: tokio::sync::broadcast::Sender<EventEnvelope>,
     /// The aggregated tool catalog (built-ins in M2; MCP sources later).
     tools: ToolHub,
+    /// Preset manifests loaded from the config's presets dir (§7.1).
+    presets: Vec<crate::preset::Preset>,
     /// Pending approvals: call_id -> resolver + trust metadata.
     pending: Mutex<HashMap<String, PendingApproval>>,
     /// Pending plan approvals: plan_id -> resolver (batch approval, §7.4).
@@ -104,12 +106,16 @@ impl Runtime {
             .with_source(Box::new(builtin::BuiltinTools::new(workspace.clone())))
             .with_source(Box::new(builtin::ShellTool::new(workspace)));
 
+        // Load preset manifests (best-effort: a bad/missing dir just means none).
+        let presets = crate::preset::Preset::load_dir(&config.presets_dir).unwrap_or_default();
+
         Runtime {
             inner: Arc::new(Inner {
                 store,
                 config,
                 bus,
                 tools,
+                presets,
                 pending: Mutex::new(HashMap::new()),
                 pending_plans: Mutex::new(HashMap::new()),
                 graduated: Mutex::new(HashSet::new()),
@@ -141,14 +147,57 @@ impl Runtime {
 
     /// Create a new session. `provider_id` defaults to the `main` role mapping.
     pub fn create_session(&self, title: &str, provider_id: Option<&str>) -> Result<String> {
+        self.create_session_with_preset(title, provider_id, None)
+    }
+
+    /// Create a session bound to a preset (its id is stored as the session's tool
+    /// policy and resolved per-turn by [`Self::session_policy`]).
+    pub fn create_session_with_preset(
+        &self,
+        title: &str,
+        provider_id: Option<&str>,
+        preset_id: Option<&str>,
+    ) -> Result<String> {
         let provider_id = self.resolve_provider_id(provider_id)?;
+        // Reject an unknown preset up front rather than silently falling back.
+        if let Some(pid) = preset_id {
+            if self.preset(pid).is_none() {
+                return Err(CoreError::Config(format!("unknown preset `{pid}`")));
+            }
+        }
+        let policy_ref = preset_id.unwrap_or("default");
         let id = format!("s_{}", &Uuid::new_v4().simple().to_string()[..8]);
         let created = self
             .inner
             .store
-            .create_session(&id, title, &provider_id, "default")?;
+            .create_session(&id, title, &provider_id, policy_ref)?;
         let _ = self.inner.bus.send(created);
         Ok(id)
+    }
+
+    /// All loaded presets (for `GET /v1/presets`).
+    pub fn presets(&self) -> &[crate::preset::Preset] {
+        &self.inner.presets
+    }
+
+    /// A preset by id.
+    pub fn preset(&self, id: &str) -> Option<&crate::preset::Preset> {
+        self.inner.presets.iter().find(|p| p.meta.id == id)
+    }
+
+    /// The tool namespaces currently available (built-ins + any MCP sources), used to
+    /// diff a preset's service requirements (§7.2).
+    pub fn available_namespaces(&self) -> Vec<String> {
+        let mut ns: Vec<String> = self
+            .inner
+            .tools
+            .catalog()
+            .into_iter()
+            .filter_map(|t| t.name.split('.').next().map(str::to_string))
+            .collect();
+        ns.sort();
+        ns.dedup();
+        ns
     }
 
     fn resolve_provider_id(&self, requested: Option<&str>) -> Result<String> {
@@ -199,9 +248,26 @@ impl Runtime {
             .ok_or_else(|| CoreError::UnknownProvider(summary.provider))
     }
 
-    /// Resolve the tool policy for a session. M2 uses a permissive dev default; M4
-    /// resolves the preset's `[tool_policy]` table here.
-    fn session_policy(&self, _session: &str) -> ToolPolicy {
+    /// Resolve the tool policy for a session. If the session was created with a preset,
+    /// its `[tool_policy]` table is enforced; otherwise a permissive dev default that
+    /// still gates every side effect.
+    fn session_policy(&self, session: &str) -> ToolPolicy {
+        let policy_ref = self
+            .inner
+            .store
+            .list_sessions()
+            .ok()
+            .and_then(|ss| ss.into_iter().find(|s| s.id == session))
+            .map(|s| s.tool_policy)
+            .unwrap_or_else(|| "default".to_string());
+
+        if policy_ref != "default" {
+            if let Some(preset) = self.preset(&policy_ref) {
+                if let Ok(policy) = preset.to_policy() {
+                    return policy;
+                }
+            }
+        }
         ToolPolicy::dev_default()
     }
 
@@ -821,6 +887,11 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut cfg = Config::demo_default();
         cfg.workspace = std::env::temp_dir().join(format!("harness-rt-{}", std::process::id()));
+        // Point at the in-repo preset manifests for the preset test.
+        cfg.presets_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("presets");
         Runtime::new(store, cfg)
     }
 
@@ -1042,5 +1113,37 @@ mod tests {
             kinds.contains(&"tool.finished"),
             "approved plan step should run"
         );
+    }
+
+    /// A session bound to a preset enforces that preset's allowlist-first policy.
+    #[tokio::test]
+    async fn preset_bound_session_uses_preset_policy() {
+        let rt = test_runtime();
+        assert!(
+            rt.preset("repo-assistant").is_some(),
+            "expected presets to load from the repo presets/ dir"
+        );
+
+        let session = rt
+            .create_session_with_preset("Repo work", None, Some("repo-assistant"))
+            .unwrap();
+        let policy = rt.session_policy(&session);
+
+        assert_eq!(policy.classify("github.list_repos"), ApprovalClass::Auto);
+        assert_eq!(
+            policy.classify("github.create_pull_request"),
+            ApprovalClass::Approve
+        );
+        assert_eq!(
+            policy.classify("github.merge_pull_request"),
+            ApprovalClass::Forbid
+        );
+        // Allowlist-first: undeclared tool is forbidden.
+        assert_eq!(policy.classify("github.delete_repo"), ApprovalClass::Forbid);
+
+        // Unknown preset is rejected at creation.
+        assert!(rt
+            .create_session_with_preset("x", None, Some("nope"))
+            .is_err());
     }
 }
