@@ -92,19 +92,24 @@ pub struct CreateSessionBody {
     title: String,
     #[serde(default)]
     provider: Option<String>,
+    /// Optional preset id; binds the session to that preset's tool policy (§7.1).
+    #[serde(default)]
+    preset: Option<String>,
 }
 fn default_title() -> String {
     "New session".to_string()
 }
 
-/// `POST /v1/sessions` — create a session (provider optional; defaults to `main`).
+/// `POST /v1/sessions` — create a session (provider + preset optional).
 pub async fn create_session(
     State(st): State<AppState>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let id = st
-        .runtime
-        .create_session(&body.title, body.provider.as_deref())?;
+    let id = st.runtime.create_session_with_preset(
+        &body.title,
+        body.provider.as_deref(),
+        body.preset.as_deref(),
+    )?;
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
@@ -141,6 +146,41 @@ pub async fn list_providers(State(st): State<AppState>) -> impl IntoResponse {
         })
         .collect();
     Json(providers)
+}
+
+/// `GET /v1/presets` — the preset catalog with enabled/schedule state (§7.1).
+pub async fn list_presets(State(st): State<AppState>) -> impl IntoResponse {
+    let presets: Vec<_> = st
+        .runtime
+        .presets()
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.meta.id,
+                "name": p.meta.name,
+                "description": p.meta.description,
+                "scheduled": p.schedule.enabled,
+            })
+        })
+        .collect();
+    Json(presets)
+}
+
+/// `GET /v1/presets/:id/requirements` — the connect-this-service checklist (§7.2).
+pub async fn preset_requirements(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let preset = st
+        .runtime
+        .preset(&id)
+        .ok_or_else(|| harness_core::CoreError::Config(format!("unknown preset `{id}`")))?;
+    let reqs = preset.requirements(&st.runtime.available_namespaces());
+    Ok(Json(serde_json::json!({
+        "id": preset.meta.id,
+        "name": preset.meta.name,
+        "requirements": reqs,
+    })))
 }
 
 /// Pairing — scaffolded (design doc §8). Returns 501 until the device-token flow lands.

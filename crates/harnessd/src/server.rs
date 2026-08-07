@@ -72,6 +72,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/:id/events", get(rest::session_events))
         // Providers (read-only in M1).
         .route("/v1/providers", get(rest::list_providers))
+        // Presets: catalog + setup checklist (§7.1–7.2).
+        .route("/v1/presets", get(rest::list_presets))
+        .route(
+            "/v1/presets/:id/requirements",
+            get(rest::preset_requirements),
+        )
         // Pairing endpoints are scaffolded; they return 501 until §8 lands.
         .route("/v1/pair/start", post(rest::pair_start))
         .route("/v1/pair/complete", post(rest::pair_complete))
