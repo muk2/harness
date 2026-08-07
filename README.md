@@ -160,16 +160,46 @@ Point a provider at OpenRouter (`base_url = "https://openrouter.ai/api/v1"`) to 
 most models with one key, or at a local Ollama (`base_url = "http://localhost:11434/v1"`)
 for a free `fast` role.
 
-**Consumer subscriptions (Claude Pro/Max, ChatGPT Plus, Cursor): not usable yet, and
-this is a deliberate policy line.** Those plans are billed for use in the vendor's own
-apps, not via the API, and vendor terms prohibit third-party products from driving them
-through consumer OAuth tokens. The design's *only* sanctioned subscription path is to
-**subprocess the vendor's official CLI on your own machine** — i.e. drive the `claude`
-Code CLI (or OpenAI's Codex CLI) as a backend. That "delegated backend" is
-[issue #4](http://100.113.110.34:3001/Muk/harness/issues/4) and is **not implemented
-yet**; when it lands it will let a Claude/ChatGPT subscription work by orchestrating the
-CLI you already run and log into. **Cursor** exposes no API for its subscription, so it
-can't be a backend. See [docs/DESIGN.md](docs/DESIGN.md) §3.2 for the full rationale.
+**Consumer subscriptions via the official CLI (Claude Pro/Max, ChatGPT Plus):**
+
+| Backend | `kind` | Uses |
+|---|---|---|
+| Claude Code CLI | `claude_cli` | your **Claude Pro/Max** login |
+| OpenAI Codex CLI | `codex_cli` | your **ChatGPT** login |
+
+These are the sanctioned subscription path (design doc §3.2, family B): the daemon
+**subprocesses the vendor's official CLI on your own machine**. Auth is inherited from
+that CLI — **the harness never sees or stores your subscription token**; you log in once
+with the vendor's own tool and the daemon orchestrates it.
+
+```toml
+[roles]
+main = "claude-sub"
+
+[[providers]]
+id = "claude-sub"
+kind = "claude_cli"        # or "codex_cli"
+model = "claude-opus-4-8"  # passed to the CLI as --model
+# command = "claude"       # optional: override the binary / full path
+```
+
+Setup:
+```bash
+npm i -g @anthropic-ai/claude-code   # or install Codex
+claude                                # log in once (uses your subscription)
+harnessd doctor                       # confirms the CLI is on PATH
+harnessd serve
+```
+
+> Policy notes: vendor terms prohibit third-party apps from using consumer OAuth tokens
+> directly or offering their login — which is exactly why this route only ever spawns the
+> *official* CLI you already run. Each CLI backend has a config kill-switch
+> (`enabled = false`); re-check vendor terms before relying on it. In this delegated mode
+> the CLI brings **its own** tools and runs under your account; bridging its permission
+> prompts into the harness's approval gate is the deeper follow-up tracked in
+> [issue #4](http://100.113.110.34:3001/Muk/harness/issues/4).
+>
+> **Cursor** exposes no API/CLI for its subscription, so it can't be a backend.
 
 ---
 
