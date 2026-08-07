@@ -22,11 +22,15 @@ pub async fn health(State(st): State<AppState>) -> impl IntoResponse {
         })
         .collect();
 
-    let all_ok = providers.iter().all(|p| p.status == "ok");
+    let workspace_ok = st.runtime.workspace_writable();
+    let all_ok = providers.iter().all(|p| p.status == "ok") && workspace_ok;
     let body = HealthResponse {
         status: if all_ok { "ok" } else { "degraded" }.to_string(),
         version: st.version.to_string(),
         uptime_secs: st.uptime_secs(),
+        tools: st.runtime.tool_count(),
+        presets: st.runtime.preset_count(),
+        workspace_ok,
         providers,
     };
     Json(body)
@@ -37,6 +41,12 @@ pub struct HealthResponse {
     status: String,
     version: String,
     uptime_secs: u64,
+    /// Tools available across all sources.
+    tools: usize,
+    /// Presets loaded.
+    presets: usize,
+    /// Whether the sandboxed workspace is writable.
+    workspace_ok: bool,
     providers: Vec<ProviderHealth>,
 }
 

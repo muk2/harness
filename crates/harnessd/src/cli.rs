@@ -39,6 +39,8 @@ enum Command {
     /// Inspect or revoke progressive-trust grants (§7.3).
     #[command(subcommand)]
     Trust(TrustCmd),
+    /// Report version and how to update (signed self-update is future; §9).
+    Update,
     /// Print version and protocol info.
     Version,
 }
@@ -64,6 +66,7 @@ impl Cli {
             Command::Doctor => doctor(config_path),
             Command::Pair => pair(),
             Command::Trust(cmd) => trust(config_path, cmd),
+            Command::Update => update(),
             Command::Version => {
                 println!(
                     "harnessd/{}  protocol {}",
@@ -137,12 +140,42 @@ fn doctor(config_path: PathBuf) -> anyhow::Result<()> {
                     Err(e) => println!("[!!]  provider '{id}': {e}"),
                 }
             }
-            println!("[ok]  bind address: {}", cfg.server.bind);
+            println!(
+                "[ok]  {} tool(s), {} preset(s) loaded",
+                rt.tool_count(),
+                rt.preset_count()
+            );
+            if rt.workspace_writable() {
+                println!("[ok]  workspace writable: {}", cfg.workspace.display());
+            } else {
+                println!("[!!]  workspace NOT writable: {}", cfg.workspace.display());
+            }
+            // Port availability: can we bind the configured address right now?
+            match std::net::TcpListener::bind(&cfg.server.bind) {
+                Ok(l) => {
+                    drop(l);
+                    println!("[ok]  bind address free: {}", cfg.server.bind);
+                }
+                Err(e) => println!("[!!]  bind {} unavailable: {e}", cfg.server.bind),
+            }
         }
         Err(e) => println!("[!!]  config: {e}"),
     }
-    // A real doctor also checks: Tailscale up, TCC/permissions (macOS), disk, port free.
-    println!("\n(TCC/permissions and Tailscale checks are added in M4.)");
+    // A full doctor also checks Tailscale up + TCC/permissions (macOS); those are
+    // environment probes tracked in the operability issue.
+    println!("\n(Tailscale + macOS TCC/permission probes are tracked in issue #8.)");
+    Ok(())
+}
+
+/// `harnessd update` — report the running version and how to update. A signed,
+/// automatic self-update lands with the release-signing work (issue #8 / #15); until
+/// then this stays honest and offline rather than pretending to swap binaries.
+fn update() -> anyhow::Result<()> {
+    println!("harnessd {}", env!("CARGO_PKG_VERSION"));
+    println!("Self-update (signature-verified binary swap) ships with signed releases.");
+    println!("For now, update in place with:");
+    println!("  curl -fsSL http://100.113.110.34:3001/Muk/harness/raw/branch/main/scripts/install.sh | sh");
+    println!("or, from a clone: git pull && cargo build --release");
     Ok(())
 }
 

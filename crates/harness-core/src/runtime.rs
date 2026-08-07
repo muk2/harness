@@ -865,6 +865,33 @@ impl Runtime {
         self.inner.store.revoke_trust(tool, scope)
     }
 
+    /// Number of tools currently in the catalog (built-ins + MCP sources).
+    pub fn tool_count(&self) -> usize {
+        self.inner.tools.catalog().len()
+    }
+
+    /// Number of loaded presets.
+    pub fn preset_count(&self) -> usize {
+        self.inner.presets.len()
+    }
+
+    /// Whether the sandboxed workspace directory is writable (a real health signal —
+    /// the fs/shell tools need it). Probes by writing and removing a temp marker.
+    pub fn workspace_writable(&self) -> bool {
+        let dir = &self.inner.config.workspace;
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let probe = dir.join(".harness-write-probe");
+        match std::fs::write(&probe, b"ok") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Ensure every configured provider can be built (used by `doctor` / health).
     pub fn validate_providers(&self) -> Vec<(String, Result<()>)> {
         self.inner
@@ -1145,5 +1172,13 @@ mod tests {
         assert!(rt
             .create_session_with_preset("x", None, Some("nope"))
             .is_err());
+    }
+
+    #[test]
+    fn health_accessors_report_state() {
+        let rt = test_runtime();
+        assert!(rt.tool_count() >= 3, "built-in fs.read/fs.write/shell.exec");
+        assert!(rt.preset_count() >= 1, "repo bundles presets");
+        assert!(rt.workspace_writable(), "temp workspace should be writable");
     }
 }
