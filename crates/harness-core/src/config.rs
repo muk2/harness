@@ -23,10 +23,18 @@ pub struct Config {
     /// Owner display name surfaced in the handshake.
     #[serde(default = "default_user_name")]
     pub user_name: String,
+    /// Root directory the built-in fs/shell tools are sandboxed to (design doc §8).
+    /// Relative paths resolve against the config dir.
+    #[serde(default = "default_workspace")]
+    pub workspace: PathBuf,
 }
 
 fn default_user_name() -> String {
     "user".to_string()
+}
+
+fn default_workspace() -> PathBuf {
+    PathBuf::from("workspace")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +141,7 @@ impl Config {
                 fast: Some("mock".to_string()),
             },
             user_name: default_user_name(),
+            workspace: std::env::temp_dir().join("harness-workspace"),
         }
     }
 

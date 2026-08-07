@@ -158,14 +158,20 @@ Tag a `v*` release to trigger cross-compiled daemon/TUI artifacts
 |---|---|---|
 | **M0** | Workspace, CI, `harnessd` health + WS, proto + fixtures | ✅ done |
 | **M1** | One provider, native chat loop, SQLite event log + replay, TUI chat | ✅ done |
-| M2 | MCP hub, tool policy, approval gates, rehearsal mode, confirmation cards | scaffolded |
+| **M2** | Tool loop + allowlist-first policy + approval gates + rehearsal mode + confirmation cards (built-in fs/shell tools; Anthropic tool-use). MCP hub is the remaining M2.5 piece. | ✅ done (native tools); MCP next |
+| M3 | OpenAI/OpenRouter/Ollama + delegated Claude Code backend; per-role routing; presets | scaffolded |
 | M3 | OpenAI/OpenRouter/Ollama + delegated Claude Code backend; per-role routing; presets | scaffolded |
 | M4 | Preset engine, guided connection + verification probes, progressive trust, pairing, installer | scaffolded |
 | M5 | iOS: pairing, transcript, approvals UI, relay + APNs, health | scaffolded |
 | M6 | Context folding, scheduling, sandboxing, Windows, web | future |
 
 "Scaffolded" means the types, seams, and docs exist and compile — the in-source `M2:` /
-`M3:` markers show exactly where each lands. The full plan is [docs/DESIGN.md](docs/DESIGN.md).
+`M3:` markers show exactly where each lands. The full plan is [docs/DESIGN.md](docs/DESIGN.md);
+the live progress tracker is the [roadmap epic](http://100.113.110.34:3001/Muk/harness/issues/12).
+
+**Setting it up / what needs you:** [docs/OPERATING.md](docs/OPERATING.md) lists every
+step that requires the operator (API keys, Tailscale, the iOS Xcode project, an Apple
+Developer account for push/TestFlight) versus what the build handles automatically.
 
 ---
 

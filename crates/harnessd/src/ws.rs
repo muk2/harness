@@ -90,6 +90,9 @@ async fn connection(socket: WebSocket, st: AppState) {
     }
 
     // ── Live loop. ───────────────────────────────────────────────────────────
+    // Device label recorded on approval events (`by`). Uses the client's self-reported
+    // name until pairing (M4) assigns a stable per-device identity.
+    let device = hello.client.clone();
     let mut bus = st.runtime.subscribe();
     let mut subscribed: HashSet<String> = HashSet::new();
 
@@ -120,7 +123,7 @@ async fn connection(socket: WebSocket, st: AppState) {
                     Some(Ok(Message::Text(t))) => {
                         match serde_json::from_str::<ClientMessage>(&t) {
                             Ok(msg) => {
-                                if handle_client_msg(&st, &mut sink, &mut subscribed, msg).await.is_err() {
+                                if handle_client_msg(&st, &mut sink, &mut subscribed, &device, msg).await.is_err() {
                                     break;
                                 }
                             }
@@ -145,6 +148,7 @@ async fn handle_client_msg(
     st: &AppState,
     sink: &mut futures::stream::SplitSink<WebSocket, Message>,
     subscribed: &mut HashSet<String>,
+    device: &str,
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
     match msg {
@@ -190,12 +194,23 @@ async fn handle_client_msg(
             send(sink, &ServerMessage::Ack { ok: true }).await?;
         }
 
-        // Approvals and cancel are wired to the runtime in M2 (tool gates). For now
-        // they ack so clients can exercise the flow end-to-end.
-        ClientMessage::Approve { .. }
-        | ClientMessage::Deny { .. }
-        | ClientMessage::CancelTurn { .. } => {
-            send(sink, &ServerMessage::Ack { ok: true }).await?;
+        // Approval gate commands (M2). The resulting tool.approved / tool.denied
+        // events reach subscribed clients over the bus.
+        ClientMessage::Approve { session, call_id } => {
+            let ok = st.runtime.approve(&session, &call_id, device).is_ok();
+            send(sink, &ServerMessage::Ack { ok }).await?;
+        }
+        ClientMessage::Deny {
+            session,
+            call_id,
+            note,
+        } => {
+            let ok = st.runtime.deny(&session, &call_id, device, note).is_ok();
+            send(sink, &ServerMessage::Ack { ok }).await?;
+        }
+        ClientMessage::CancelTurn { session } => {
+            let ok = st.runtime.cancel_turn(&session).is_ok();
+            send(sink, &ServerMessage::Ack { ok }).await?;
         }
     }
     Ok(())
