@@ -94,6 +94,45 @@ cargo run --bin harness-tui -- --script "hello there"
 `--script` connects, creates a session, sends one message, and prints the event stream
 until the turn goes idle — a full end-to-end exercise of daemon + protocol + runtime.
 
+## Using the TUI
+
+Launch it with the daemon running: `cargo run --bin harness-tui` (add
+`--url http://<host>:8787` for a remote daemon, `--token <device-token>` if pairing is
+enabled). On first launch against an empty daemon it **auto-creates a session** and puts
+your cursor in the message box, so you can just start typing.
+
+Layout: a session list (left), the live transcript (center), an approval card overlay
+when the agent wants to run a side-effectful tool, and a status/usage bar.
+
+| Key | Action |
+|---|---|
+| type + **Enter** | send your message to the active session |
+| **Ctrl-N** | create a new session (and open it) |
+| **↑ / ↓** | move the session selection |
+| **Tab** | toggle focus between the session list and the message box |
+| **Enter** (on the list / no active session) | open the selected session |
+| **y** / **n** | approve / deny a pending tool call |
+| **a** | approve **and** "always allow" this tool on this scope (progressive trust) |
+| **p** / **x** | approve / deny a proposed **plan** (batch approval) |
+| **Ctrl-C** or **Esc** | quit |
+
+**Try the agent loop end-to-end (no API key needed).** With the `mock` provider, type a
+message to see a streamed reply. To exercise the **tool approval gate**, send the
+deterministic hook:
+
+```
+/tool fs.write {"path":"hello.txt","content":"hi"}
+```
+
+You'll see a tool card → press **y** (or **a** to always-allow) → the file is written to
+the daemon's workspace dir. `/plan hello.txt` demonstrates plan (batch) approval — press
+**p** to approve. With a real model (below), just ask in plain language
+("write a file called notes.md with today's date") and the same gate applies.
+
+> Nothing happening on launch? Make sure `harnessd serve` is running and reachable at
+> `--url` (default `http://127.0.0.1:8787`); check `harnessd doctor` and
+> `curl http://127.0.0.1:8787/v1/health`.
+
 ### Use a real model (Anthropic)
 
 Edit the config `harnessd init` wrote (path from `harnessd doctor`), set
@@ -106,6 +145,31 @@ cargo run --bin harnessd -- serve
 
 Secrets are read from the named env var and never written to the config or the event
 log. (Keyring / age-file storage is a later milestone; see [docs/DESIGN.md](docs/DESIGN.md) §8.)
+
+### Which providers / subscriptions work?
+
+**Today (API keys — pay-per-token):**
+
+| Provider | `kind` | Notes |
+|---|---|---|
+| Anthropic | `anthropic` | native Messages API, streaming + tools |
+| OpenAI / OpenRouter / Groq / **Ollama** | `openai_compatible` | one adapter, selected by `base_url`; Ollama is free & local (no key) |
+| Mock | `mock` | zero-key, deterministic — for trying the stack |
+
+Point a provider at OpenRouter (`base_url = "https://openrouter.ai/api/v1"`) to reach
+most models with one key, or at a local Ollama (`base_url = "http://localhost:11434/v1"`)
+for a free `fast` role.
+
+**Consumer subscriptions (Claude Pro/Max, ChatGPT Plus, Cursor): not usable yet, and
+this is a deliberate policy line.** Those plans are billed for use in the vendor's own
+apps, not via the API, and vendor terms prohibit third-party products from driving them
+through consumer OAuth tokens. The design's *only* sanctioned subscription path is to
+**subprocess the vendor's official CLI on your own machine** — i.e. drive the `claude`
+Code CLI (or OpenAI's Codex CLI) as a backend. That "delegated backend" is
+[issue #4](http://100.113.110.34:3001/Muk/harness/issues/4) and is **not implemented
+yet**; when it lands it will let a Claude/ChatGPT subscription work by orchestrating the
+CLI you already run and log into. **Cursor** exposes no API for its subscription, so it
+can't be a backend. See [docs/DESIGN.md](docs/DESIGN.md) §3.2 for the full rationale.
 
 ---
 

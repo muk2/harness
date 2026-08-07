@@ -56,4 +56,13 @@ for expected in "welcome:" "event: session.created" "event: user.message" \
   echo "$OUT" | grep -qF "$expected" || { echo "MISSING: $expected"; exit 1; }
 done
 
+# Deeper live check (chat + the tool approval gate over a raw WebSocket). Requires the
+# python `websockets` package; skipped gracefully if it isn't installed so CI stays green.
+if python3 -c "import websockets" >/dev/null 2>&1; then
+  echo "==> live-verify: chat + tool approval gate over WebSocket"
+  python3 "$(dirname "$0")/live-verify.py" "$BASE" || { echo "live-verify FAILED"; exit 1; }
+else
+  echo "==> live-verify skipped (pip install websockets to enable)"
+fi
+
 echo "==> e2e smoke OK"
