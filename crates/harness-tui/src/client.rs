@@ -41,12 +41,69 @@ impl Endpoint {
             .context("create_session: missing id in response")
     }
 
+    /// Create a session bound to a specific provider.
+    pub async fn create_session_with(&self, title: &str, provider: &str) -> Result<String> {
+        let url = format!("{}/v1/sessions", self.base);
+        let resp = reqwest_post(
+            &url,
+            &serde_json::json!({ "title": title, "provider": provider }),
+        )
+        .await?;
+        resp.get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .context("create_session: missing id in response")
+    }
+
     /// List sessions via REST.
     pub async fn list_sessions(&self) -> Result<Vec<SessionRow>> {
         let url = format!("{}/v1/sessions", self.base);
         let text = http_get(&url).await?;
         serde_json::from_str(&text).context("parsing session list")
     }
+
+    /// List providers (config + overlay) with credential status.
+    pub async fn list_providers(&self) -> Result<Vec<ProviderRow>> {
+        let url = format!("{}/v1/providers", self.base);
+        let text = http_get(&url).await?;
+        serde_json::from_str(&text).context("parsing provider list")
+    }
+
+    /// Add or update a provider; `api_key` (if any) is stored server-side.
+    pub async fn add_provider(
+        &self,
+        id: &str,
+        kind: &str,
+        model: &str,
+        base_url: Option<&str>,
+        command: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<()> {
+        let url = format!("{}/v1/providers", self.base);
+        let mut body = serde_json::json!({ "id": id, "kind": kind, "model": model });
+        if let Some(b) = base_url {
+            body["base_url"] = serde_json::json!(b);
+        }
+        if let Some(c) = command {
+            body["command"] = serde_json::json!(c);
+        }
+        if let Some(k) = api_key {
+            body["api_key"] = serde_json::json!(k);
+        }
+        reqwest_post(&url, &body).await?;
+        Ok(())
+    }
+}
+
+/// A row in the provider list (mirrors the daemon's provider DTO).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ProviderRow {
+    pub id: String,
+    pub model: String,
+    #[serde(default)]
+    pub has_key: bool,
+    #[serde(default)]
+    pub is_main: bool,
 }
 
 /// A row in the session list (subset of the daemon's SessionDto).

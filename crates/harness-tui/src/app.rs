@@ -3,8 +3,100 @@
 //! Rendering lives in [`crate::ui`]; this module holds the model and the reducer so the
 //! interesting logic is testable without a terminal.
 
-use crate::client::SessionRow;
+use crate::client::{ProviderRow, SessionRow};
 use harness_proto::{ClientMessage, Event, ServerMessage};
+
+/// Which top-level screen the TUI is showing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Screen {
+    Chat,
+    Providers,
+}
+
+/// Sub-mode within the Providers screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProviderMode {
+    /// Browsing configured providers.
+    List,
+    /// Picking a provider template to add.
+    AddMenu,
+    /// Typing/pasting an API key for the chosen template.
+    KeyEntry,
+}
+
+/// A curated provider you can add from the TUI (opencode-style), so common setups need
+/// no config editing. Subscription entries drive the vendor CLI (no key stored).
+#[derive(Debug, Clone)]
+pub struct ProviderTemplate {
+    pub label: &'static str,
+    pub id: &'static str,
+    pub kind: &'static str,
+    pub model: &'static str,
+    pub base_url: Option<&'static str>,
+    pub command: Option<&'static str>,
+    /// Whether this template needs an API key (false = subscription CLI / local).
+    pub needs_key: bool,
+}
+
+/// The built-in provider templates offered by the Add menu.
+pub fn provider_templates() -> Vec<ProviderTemplate> {
+    vec![
+        ProviderTemplate {
+            label: "Claude subscription (Claude Code CLI)",
+            id: "claude-sub",
+            kind: "claude_cli",
+            model: "sonnet",
+            base_url: None,
+            command: None,
+            needs_key: false,
+        },
+        ProviderTemplate {
+            label: "ChatGPT subscription (Codex CLI)",
+            id: "codex-sub",
+            kind: "codex_cli",
+            model: "gpt-5-codex",
+            base_url: None,
+            command: None,
+            needs_key: false,
+        },
+        ProviderTemplate {
+            label: "Anthropic (API key)",
+            id: "anthropic",
+            kind: "anthropic",
+            model: "claude-opus-4-8",
+            base_url: None,
+            command: None,
+            needs_key: true,
+        },
+        ProviderTemplate {
+            label: "OpenAI (API key)",
+            id: "openai",
+            kind: "openai_compatible",
+            model: "gpt-4o",
+            base_url: None,
+            command: None,
+            needs_key: true,
+        },
+        ProviderTemplate {
+            label: "OpenRouter (API key)",
+            id: "openrouter",
+            kind: "openai_compatible",
+            model: "openai/gpt-4o",
+            base_url: Some("https://openrouter.ai/api/v1"),
+            command: None,
+            needs_key: true,
+        },
+        ProviderTemplate {
+            label: "Ollama (local, no key)",
+            id: "ollama",
+            kind: "openai_compatible",
+            model: "llama3.1",
+            base_url: Some("http://localhost:11434/v1"),
+            command: None,
+            needs_key: false,
+        },
+    ]
+}
 
 /// One rendered line in the transcript.
 #[derive(Debug, Clone)]
@@ -47,6 +139,15 @@ pub struct App {
     /// Id of a proposed plan awaiting the user's batch approval, if any.
     pub pending_plan: Option<String>,
     pub should_quit: bool,
+    // ── Providers/settings screen ──
+    pub screen: Screen,
+    pub providers: Vec<ProviderRow>,
+    pub prov_sel: usize,
+    pub prov_mode: ProviderMode,
+    /// Selection index in the Add-provider template menu.
+    pub add_sel: usize,
+    /// API-key buffer while in KeyEntry mode (rendered masked).
+    pub key_buffer: String,
 }
 
 impl App {
@@ -64,7 +165,40 @@ impl App {
             pending: None,
             pending_plan: None,
             should_quit: false,
+            screen: Screen::Chat,
+            providers: Vec::new(),
+            prov_sel: 0,
+            prov_mode: ProviderMode::List,
+            add_sel: 0,
+            key_buffer: String::new(),
         }
+    }
+
+    /// The provider id of the active session (for the status bar).
+    pub fn active_provider(&self) -> Option<&str> {
+        let id = self.active_session.as_deref()?;
+        self.sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.provider.as_str())
+    }
+
+    /// Enter the providers screen with a fresh list.
+    pub fn open_providers(&mut self, rows: Vec<ProviderRow>) {
+        self.providers = rows;
+        self.screen = Screen::Providers;
+        self.prov_mode = ProviderMode::List;
+        self.prov_sel = 0;
+    }
+
+    /// The provider id currently selected in the List pane, if any.
+    pub fn selected_provider_id(&self) -> Option<String> {
+        self.providers.get(self.prov_sel).map(|p| p.id.clone())
+    }
+
+    /// The template currently highlighted in the Add menu.
+    pub fn selected_template(&self) -> Option<ProviderTemplate> {
+        provider_templates().into_iter().nth(self.add_sel)
     }
 
     /// The id of the currently selected session in the list, if any.
@@ -380,6 +514,52 @@ mod tests {
             Some(ClientMessage::ResolvePlan { plan_id, approve, .. }) if plan_id == "p1" && approve
         ));
         assert!(app.pending_plan.is_none());
+    }
+
+    #[test]
+    fn providers_screen_navigation() {
+        let mut app = App::new(vec![]);
+        let rows = vec![
+            ProviderRow {
+                id: "mock".into(),
+                model: "m".into(),
+                has_key: true,
+                is_main: true,
+            },
+            ProviderRow {
+                id: "anthropic".into(),
+                model: "opus".into(),
+                has_key: false,
+                is_main: false,
+            },
+        ];
+        app.open_providers(rows);
+        assert_eq!(app.screen, Screen::Providers);
+        assert_eq!(app.prov_mode, ProviderMode::List);
+        assert_eq!(app.selected_provider_id().as_deref(), Some("mock"));
+
+        // The Add menu exposes the curated templates (Claude/Codex subscriptions first).
+        assert!(provider_templates().len() >= 6);
+        app.add_sel = 2; // "Anthropic (API key)"
+        let t = app.selected_template().unwrap();
+        assert_eq!(t.id, "anthropic");
+        assert!(t.needs_key);
+        // The subscription template needs no key.
+        app.add_sel = 0;
+        assert!(!app.selected_template().unwrap().needs_key);
+    }
+
+    #[test]
+    fn active_provider_reflects_session() {
+        let rows = vec![SessionRow {
+            id: "s1".into(),
+            title: "T".into(),
+            provider: "claude-sub".into(),
+            last_activity: "".into(),
+        }];
+        let mut app = App::new(rows);
+        app.open_session("s1");
+        assert_eq!(app.active_provider(), Some("claude-sub"));
     }
 
     #[test]

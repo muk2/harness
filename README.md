@@ -108,6 +108,7 @@ when the agent wants to run a side-effectful tool, and a status/usage bar.
 |---|---|
 | type + **Enter** | send your message to the active session |
 | **Ctrl-N** | create a new session (and open it) |
+| **Ctrl-P** | open the **Providers / settings** screen (add a provider, enter an API key, switch model) |
 | **↑ / ↓** | move the session selection |
 | **Tab** | toggle focus between the session list and the message box |
 | **Enter** (on the list / no active session) | open the selected session |
@@ -115,6 +116,25 @@ when the agent wants to run a side-effectful tool, and a status/usage bar.
 | **a** | approve **and** "always allow" this tool on this scope (progressive trust) |
 | **p** / **x** | approve / deny a proposed **plan** (batch approval) |
 | **Ctrl-C** or **Esc** | quit |
+
+The status bar always shows the active session's **provider/model** and an `^P providers`
+hint.
+
+### Connecting a model from the TUI (no config editing)
+
+Press **Ctrl-P** for the providers screen — this is the easy path to auth in:
+
+1. **`n`** → pick a provider from the list:
+   - *Claude subscription (Claude Code CLI)* / *ChatGPT subscription (Codex CLI)* — uses
+     your existing CLI login; **no key stored**. (Install + `claude` / `codex` login first.)
+   - *Anthropic / OpenAI / OpenRouter (API key)* — you'll be prompted to paste a key.
+   - *Ollama (local, no key)*.
+2. If it needs a key, paste it (input is masked) and press **Enter**.
+3. The provider is saved and a **new session opens using it** immediately — start typing.
+
+Keys are stored server-side in a `0600` `auth.json` (never echoed back, never in the
+event log); added providers persist across restarts. `↑/↓` + **Enter** in the list also
+switches an existing provider. This is equivalent to the config edit below, just in-app.
 
 **Try the agent loop end-to-end (no API key needed).** With the `mock` provider, type a
 message to see a streamed reply. To exercise the **tool approval gate**, send the

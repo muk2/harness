@@ -65,8 +65,12 @@ pub fn router(state: AppState) -> Router {
             get(rest::list_sessions).post(rest::create_session),
         )
         .route("/v1/sessions/:id/events", get(rest::session_events))
-        // Providers (read-only in M1).
-        .route("/v1/providers", get(rest::list_providers))
+        // Providers: list (with credential status) + add/update + set-key (§3, TUI setup).
+        .route(
+            "/v1/providers",
+            get(rest::list_providers).post(rest::add_provider),
+        )
+        .route("/v1/providers/:id/key", post(rest::set_provider_key))
         // Presets: catalog + setup checklist (§7.1–7.2).
         .route("/v1/presets", get(rest::list_presets))
         .route(

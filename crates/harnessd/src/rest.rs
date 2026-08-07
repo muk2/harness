@@ -139,12 +139,12 @@ pub async fn session_events(
     Ok(Json(events))
 }
 
-/// `GET /v1/providers` — configured providers and enabled state.
+/// `GET /v1/providers` — providers (config + runtime overlay) with credential status.
 pub async fn list_providers(State(st): State<AppState>) -> impl IntoResponse {
+    let main = st.runtime.config().roles.main.clone();
     let providers: Vec<_> = st
         .runtime
-        .config()
-        .providers
+        .all_providers()
         .iter()
         .map(|p| {
             serde_json::json!({
@@ -152,10 +152,60 @@ pub async fn list_providers(State(st): State<AppState>) -> impl IntoResponse {
                 "kind": p.kind,
                 "model": p.model,
                 "enabled": p.enabled,
+                "has_key": st.runtime.provider_has_key(p),
+                "is_main": main.as_deref() == Some(p.id.as_str()),
             })
         })
         .collect();
     Json(providers)
+}
+
+#[derive(Deserialize)]
+pub struct AddProviderBody {
+    id: String,
+    kind: harness_core::config::ProviderKind,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+/// `POST /v1/providers` — add or update a provider from a client (the TUI provider
+/// screen). An `api_key`, if present, is stored in the secret store (never echoed back).
+pub async fn add_provider(
+    State(st): State<AppState>,
+    Json(body): Json<AddProviderBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cfg = harness_core::config::ProviderConfig {
+        id: body.id.clone(),
+        kind: body.kind,
+        model: body.model,
+        api_key_env: None,
+        base_url: body.base_url,
+        command: body.command,
+        enabled: true,
+    };
+    st.runtime.add_or_update_provider(cfg, body.api_key)?;
+    Ok(Json(serde_json::json!({ "id": body.id, "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct SetKeyBody {
+    api_key: String,
+}
+
+/// `POST /v1/providers/:id/key` — set/replace a provider's API key (secret store).
+pub async fn set_provider_key(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetKeyBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    st.runtime.set_provider_key(&id, &body.api_key)?;
+    Ok(Json(serde_json::json!({ "id": id, "ok": true })))
 }
 
 /// `GET /v1/presets` — the preset catalog with enabled/schedule state (§7.1).

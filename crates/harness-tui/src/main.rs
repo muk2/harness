@@ -96,11 +96,24 @@ async fn run_script(endpoint: Endpoint, message: &str) -> Result<()> {
     }
 }
 
-/// What a key press asks the app to do. `Send` goes over the WebSocket; `NewSession`
-/// needs an async REST call, so the interactive loop (not the sync key handler) runs it.
+/// What a key press asks the app to do. `Send` goes over the WebSocket; the rest need
+/// async REST calls, so the interactive loop (not the sync key handler) runs them.
 enum Action {
     Send(ClientMessage),
     NewSession,
+    /// Open the providers/settings screen (fetches the list first).
+    OpenProviders,
+    /// Make this provider active: create a new session bound to it and open it.
+    UseProvider(String),
+    /// Add/update a provider (optionally with a key), then use it.
+    AddProvider {
+        id: String,
+        kind: String,
+        model: String,
+        base_url: Option<String>,
+        command: Option<String>,
+        api_key: Option<String>,
+    },
 }
 
 /// Interactive ratatui mode.
@@ -151,6 +164,43 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                                     Err(e) => { app.status = format!("create failed: {e}"); }
                                 }
                             }
+                            Some(Action::OpenProviders) => {
+                                match rest.list_providers().await {
+                                    Ok(rows) => app.open_providers(rows),
+                                    Err(e) => app.status = format!("providers unavailable: {e}"),
+                                }
+                            }
+                            Some(Action::UseProvider(id)) => {
+                                match rest.create_session_with("New session", &id).await {
+                                    Ok(sid) => {
+                                        app.screen = app::Screen::Chat;
+                                        app.set_sessions(rest.list_sessions().await.unwrap_or_default());
+                                        app.open_session(&sid);
+                                        app.status = format!("using {id}");
+                                        let _ = conn.outgoing.send(ClientMessage::Subscribe { session: sid, from_seq: 0 });
+                                    }
+                                    Err(e) => app.status = format!("could not use {id}: {e}"),
+                                }
+                            }
+                            Some(Action::AddProvider { id, kind, model, base_url, command, api_key }) => {
+                                app.status = format!("saving {id}…");
+                                match rest.add_provider(&id, &kind, &model, base_url.as_deref(), command.as_deref(), api_key.as_deref()).await {
+                                    Ok(()) => {
+                                        // Immediately use the new provider: create + open a session.
+                                        match rest.create_session_with("New session", &id).await {
+                                            Ok(sid) => {
+                                                app.screen = app::Screen::Chat;
+                                                app.set_sessions(rest.list_sessions().await.unwrap_or_default());
+                                                app.open_session(&sid);
+                                                app.status = format!("added + using {id}");
+                                                let _ = conn.outgoing.send(ClientMessage::Subscribe { session: sid, from_seq: 0 });
+                                            }
+                                            Err(e) => app.status = format!("added {id}, but session failed: {e}"),
+                                        }
+                                    }
+                                    Err(e) => app.status = format!("add {id} failed: {e}"),
+                                }
+                            }
                             None => {}
                         }
                     }
@@ -172,12 +222,22 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
 /// Map a key press to an optional [`Action`]. Kept out of `main` for clarity and so the
 /// pure state transitions stay testable in `app.rs`.
 fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
-    // Global quit.
+    // Global quit (Ctrl-C always; Esc quits only from the chat screen with empty input).
     if (code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL))
-        || (code == KeyCode::Esc && app.input.is_empty())
+        || (code == KeyCode::Esc && app.screen == app::Screen::Chat && app.input.is_empty())
     {
         app.should_quit = true;
         return None;
+    }
+
+    // The providers/settings screen has its own key map.
+    if app.screen == app::Screen::Providers {
+        return handle_provider_key(app, code);
+    }
+
+    // Open the providers/settings screen (Ctrl-P).
+    if code == KeyCode::Char('p') && mods.contains(KeyModifiers::CONTROL) {
+        return Some(Action::OpenProviders);
     }
 
     // Pending approval intercepts y/n/a (a = approve + always allow this tool/scope).
@@ -237,5 +297,99 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
             None
         }
         _ => None,
+    }
+}
+
+/// Key map for the providers/settings screen (List → AddMenu → KeyEntry).
+fn handle_provider_key(app: &mut App, code: KeyCode) -> Option<Action> {
+    use app::ProviderMode::*;
+    match app.prov_mode {
+        List => match code {
+            KeyCode::Esc => {
+                app.screen = app::Screen::Chat;
+                None
+            }
+            KeyCode::Up => {
+                app.prov_sel = app.prov_sel.saturating_sub(1);
+                None
+            }
+            KeyCode::Down => {
+                if app.prov_sel + 1 < app.providers.len() {
+                    app.prov_sel += 1;
+                }
+                None
+            }
+            KeyCode::Char('n') => {
+                app.prov_mode = AddMenu;
+                app.add_sel = 0;
+                None
+            }
+            KeyCode::Enter => app.selected_provider_id().map(Action::UseProvider),
+            _ => None,
+        },
+        AddMenu => match code {
+            KeyCode::Esc => {
+                app.prov_mode = List;
+                None
+            }
+            KeyCode::Up => {
+                app.add_sel = app.add_sel.saturating_sub(1);
+                None
+            }
+            KeyCode::Down => {
+                if app.add_sel + 1 < app::provider_templates().len() {
+                    app.add_sel += 1;
+                }
+                None
+            }
+            KeyCode::Enter => {
+                let t = app.selected_template()?;
+                if t.needs_key {
+                    app.key_buffer.clear();
+                    app.prov_mode = KeyEntry;
+                    None
+                } else {
+                    // Subscription CLI / local — no key needed; add and use immediately.
+                    Some(Action::AddProvider {
+                        id: t.id.into(),
+                        kind: t.kind.into(),
+                        model: t.model.into(),
+                        base_url: t.base_url.map(Into::into),
+                        command: t.command.map(Into::into),
+                        api_key: None,
+                    })
+                }
+            }
+            _ => None,
+        },
+        KeyEntry => match code {
+            KeyCode::Esc => {
+                app.prov_mode = AddMenu;
+                app.key_buffer.clear();
+                None
+            }
+            KeyCode::Enter => {
+                let t = app.selected_template()?;
+                let key = std::mem::take(&mut app.key_buffer);
+                app.prov_mode = List;
+                Some(Action::AddProvider {
+                    id: t.id.into(),
+                    kind: t.kind.into(),
+                    model: t.model.into(),
+                    base_url: t.base_url.map(Into::into),
+                    command: t.command.map(Into::into),
+                    api_key: Some(key),
+                })
+            }
+            KeyCode::Char(c) => {
+                app.key_buffer.push(c);
+                None
+            }
+            KeyCode::Backspace => {
+                app.key_buffer.pop();
+                None
+            }
+            _ => None,
+        },
     }
 }
