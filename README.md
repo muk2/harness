@@ -166,6 +166,27 @@ cargo run --bin harnessd -- serve
 Secrets are read from the named env var and never written to the config or the event
 log. (Keyring / age-file storage is a later milestone; see [docs/DESIGN.md](docs/DESIGN.md) §8.)
 
+### Connecting services (MCP)
+
+External services become gated tools via [MCP](https://modelcontextprotocol.io). Add a
+stdio server under `[[services]]`; its tools appear namespaced (`<id>.<tool>`) and are
+subject to the same allowlist-first policy + approval gate as the built-ins:
+
+```toml
+[[services]]
+id = "github"                       # tools show up as github.*
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+# enabled = true
+```
+
+On `harnessd serve` the daemon connects each server, lists its tools, and (using the
+server's `readOnlyHint`/`destructiveHint` annotations) seeds a conservative approval
+class — reads auto, writes/destructive gated. A server that fails to connect is logged
+and skipped, never blocking startup. Preset requirements (e.g. repo-assistant's
+`github`) light up automatically once the matching server is connected.
+
 ### Which providers / subscriptions work?
 
 **Today (API keys — pay-per-token):**

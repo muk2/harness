@@ -13,6 +13,7 @@
 //! raw JSON args.
 
 pub mod builtin;
+pub mod mcp;
 
 use crate::error::{CoreError, Result};
 use async_trait::async_trait;

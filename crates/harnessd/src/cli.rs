@@ -110,7 +110,18 @@ fn build_runtime(config_path: &std::path::Path) -> anyhow::Result<(Config, Runti
 }
 
 async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
-    let (config, runtime) = build_runtime(&config_path)?;
+    // serve() connects MCP services (async), unlike the sync CLI helpers.
+    let config = Config::load(&config_path).context("loading config")?;
+    let db = paths::resolve_db_path(&config.server.db_path, &config_path);
+    if let Some(parent) = db.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let store = Store::open(&db).with_context(|| format!("opening db at {}", db.display()))?;
+    let state_dir = db
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let runtime = Runtime::with_state_dir_and_services(store, config.clone(), &state_dir).await;
     let bind = config.server.bind.clone();
 
     let state = AppState::new(runtime);
