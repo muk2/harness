@@ -7,6 +7,7 @@
 
 pub mod anthropic;
 pub mod mock;
+pub mod openai;
 
 use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{CoreError, Result};
@@ -193,9 +194,17 @@ pub fn build(cfg: &ProviderConfig) -> Result<Box<dyn Provider>> {
                 cfg.base_url.clone(),
             )))
         }
-        ProviderKind::OpenAiCompatible => Err(CoreError::Provider(
-            "openai-compatible backend is scaffolded for M3; not yet implemented".into(),
-        )),
+        ProviderKind::OpenAiCompatible => {
+            // Key is optional: local endpoints (Ollama) need none. A configured
+            // `api_key_env` that is unset is still an error (likely a misconfig).
+            let key = resolve_key_optional(cfg)?;
+            Ok(Box::new(openai::OpenAiProvider::new(
+                cfg.id.clone(),
+                cfg.model.clone(),
+                key,
+                cfg.base_url.clone(),
+            )))
+        }
     }
 }
 
@@ -209,4 +218,13 @@ fn resolve_key(cfg: &ProviderConfig) -> Result<String> {
             cfg.id
         ))
     })
+}
+
+/// Like [`resolve_key`] but returns `None` when no `api_key_env` is configured (e.g.
+/// a local Ollama server). A configured-but-unset env var is still an error.
+fn resolve_key_optional(cfg: &ProviderConfig) -> Result<Option<String>> {
+    match cfg.api_key_env.as_deref() {
+        None => Ok(None),
+        Some(_) => resolve_key(cfg).map(Some),
+    }
 }
