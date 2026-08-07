@@ -186,7 +186,7 @@ fn draw_approval(f: &mut Frame, card: &crate::app::ApprovalCard) {
         Line::from(format!("reversibility: {}", card.reversibility)),
         Line::from(""),
         Line::from(Span::styled(
-            "[y] approve    [n] deny",
+            "[y] approve   [a] always allow   [n] deny",
             Style::default().fg(Color::Cyan),
         )),
     ];

@@ -6,6 +6,7 @@
 //! system stays resilient to vendor-policy churn.
 
 pub mod anthropic;
+pub mod cli;
 pub mod mock;
 pub mod openai;
 
@@ -205,6 +206,22 @@ pub fn build(cfg: &ProviderConfig) -> Result<Box<dyn Provider>> {
                 cfg.base_url.clone(),
             )))
         }
+        ProviderKind::ClaudeCli => Ok(Box::new(cli::CliProvider::new(
+            cfg.id.clone(),
+            cfg.model.clone(),
+            cfg.command.clone().unwrap_or_else(|| {
+                cli::CliProvider::default_command(cli::CliKind::ClaudeCode).into()
+            }),
+            cli::CliKind::ClaudeCode,
+        ))),
+        ProviderKind::CodexCli => Ok(Box::new(cli::CliProvider::new(
+            cfg.id.clone(),
+            cfg.model.clone(),
+            cfg.command
+                .clone()
+                .unwrap_or_else(|| cli::CliProvider::default_command(cli::CliKind::Codex).into()),
+            cli::CliKind::Codex,
+        ))),
     }
 }
 

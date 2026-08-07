@@ -96,11 +96,35 @@ async fn run_script(endpoint: Endpoint, message: &str) -> Result<()> {
     }
 }
 
+/// What a key press asks the app to do. `Send` goes over the WebSocket; `NewSession`
+/// needs an async REST call, so the interactive loop (not the sync key handler) runs it.
+enum Action {
+    Send(ClientMessage),
+    NewSession,
+}
+
 /// Interactive ratatui mode.
 async fn run_interactive(endpoint: Endpoint) -> Result<()> {
-    let sessions = endpoint.list_sessions().await.unwrap_or_default();
-    let mut app = App::new(sessions);
+    // Keep an Endpoint clone for REST (create/list); the other is moved into the socket.
+    let rest = endpoint.clone();
+    let mut sessions = rest.list_sessions().await.unwrap_or_default();
+
     let mut conn = client::connect(endpoint).await?;
+
+    // First-run UX: an empty daemon has no sessions and nothing to open, which reads as
+    // "the TUI does nothing". Create one so the user lands ready to type.
+    let mut app = App::new(sessions.clone());
+    if sessions.is_empty() {
+        if let Ok(id) = rest.create_session("New session").await {
+            sessions = rest.list_sessions().await.unwrap_or_default();
+            app = App::new(sessions);
+            app.open_session(&id);
+            let _ = conn.outgoing.send(ClientMessage::Subscribe {
+                session: id,
+                from_seq: 0,
+            });
+        }
+    }
 
     let mut terminal = ratatui::init();
     let mut keys = EventStream::new();
@@ -114,8 +138,20 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
             maybe_key = keys.next() => {
                 if let Some(Ok(CEvent::Key(key))) = maybe_key {
                     if key.kind == KeyEventKind::Press {
-                        if let Some(cmd) = handle_key(&mut app, key.code, key.modifiers) {
-                            let _ = conn.outgoing.send(cmd);
+                        match handle_key(&mut app, key.code, key.modifiers) {
+                            Some(Action::Send(cmd)) => { let _ = conn.outgoing.send(cmd); }
+                            Some(Action::NewSession) => {
+                                app.status = "creating session…".into();
+                                match rest.create_session("New session").await {
+                                    Ok(id) => {
+                                        app.set_sessions(rest.list_sessions().await.unwrap_or_default());
+                                        app.open_session(&id);
+                                        let _ = conn.outgoing.send(ClientMessage::Subscribe { session: id, from_seq: 0 });
+                                    }
+                                    Err(e) => { app.status = format!("create failed: {e}"); }
+                                }
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -133,8 +169,9 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
     Ok(())
 }
 
-/// Map a key press to an optional command to send. Kept out of `main` for clarity.
-fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<ClientMessage> {
+/// Map a key press to an optional [`Action`]. Kept out of `main` for clarity and so the
+/// pure state transitions stay testable in `app.rs`.
+fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
     // Global quit.
     if (code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL))
         || (code == KeyCode::Esc && app.input.is_empty())
@@ -146,9 +183,9 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Client
     // Pending approval intercepts y/n/a (a = approve + always allow this tool/scope).
     if app.pending.is_some() {
         match code {
-            KeyCode::Char('y') => return app.resolve_pending(true, false),
-            KeyCode::Char('a') => return app.resolve_pending(true, true),
-            KeyCode::Char('n') => return app.resolve_pending(false, false),
+            KeyCode::Char('y') => return app.resolve_pending(true, false).map(Action::Send),
+            KeyCode::Char('a') => return app.resolve_pending(true, true).map(Action::Send),
+            KeyCode::Char('n') => return app.resolve_pending(false, false).map(Action::Send),
             _ => {}
         }
     }
@@ -156,19 +193,15 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Client
     // Pending plan intercepts p/x (approve/deny the whole plan).
     if app.pending_plan.is_some() {
         match code {
-            KeyCode::Char('p') => return app.resolve_plan(true),
-            KeyCode::Char('x') => return app.resolve_plan(false),
+            KeyCode::Char('p') => return app.resolve_plan(true).map(Action::Send),
+            KeyCode::Char('x') => return app.resolve_plan(false).map(Action::Send),
             _ => {}
         }
     }
 
-    // New session.
+    // New session (Ctrl-N) — the interactive loop performs the REST create.
     if code == KeyCode::Char('n') && mods.contains(KeyModifiers::CONTROL) {
-        // Fire-and-forget REST create is handled by the daemon; here we just hint. A
-        // full impl would await create_session then refresh the list. Kept simple: the
-        // user re-launches to see new sessions, or uses `harness-tui --script`.
-        app.status = "use `harnessd`/REST to create sessions in M1".into();
-        return None;
+        return Some(Action::NewSession);
     }
 
     match code {
@@ -190,9 +223,9 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Client
         }
         KeyCode::Enter => {
             if app.focus == Focus::Sessions || app.active_session.is_none() {
-                app.open_selected()
+                app.open_selected().map(Action::Send)
             } else {
-                app.submit_input()
+                app.submit_input().map(Action::Send)
             }
         }
         KeyCode::Char(c) if app.focus == Focus::Input => {

@@ -158,6 +158,23 @@ fn doctor(config_path: PathBuf) -> anyhow::Result<()> {
                 rt.tool_count(),
                 rt.preset_count()
             );
+            // Delegated CLI backends need their vendor CLI on PATH + a prior login.
+            for p in &cfg.providers {
+                use harness_core::config::ProviderKind;
+                let cmd = match p.kind {
+                    ProviderKind::ClaudeCli => p.command.clone().unwrap_or_else(|| "claude".into()),
+                    ProviderKind::CodexCli => p.command.clone().unwrap_or_else(|| "codex".into()),
+                    _ => continue,
+                };
+                if harness_core::provider::cli::is_on_path(&cmd) {
+                    println!(
+                        "[ok]  CLI backend '{}' found: `{cmd}` on PATH (ensure you've logged in)",
+                        p.id
+                    );
+                } else {
+                    println!("[!!]  CLI backend '{}' missing: `{cmd}` not on PATH", p.id);
+                }
+            }
             if rt.workspace_writable() {
                 println!("[ok]  workspace writable: {}", cfg.workspace.display());
             } else {

@@ -72,6 +72,28 @@ impl App {
         self.sessions.get(self.selected).map(|s| s.id.as_str())
     }
 
+    /// Replace the session list (after a REST refresh).
+    pub fn set_sessions(&mut self, sessions: Vec<SessionRow>) {
+        self.sessions = sessions;
+        if self.selected >= self.sessions.len() {
+            self.selected = self.sessions.len().saturating_sub(1);
+        }
+    }
+
+    /// Make `id` the active session and reset the transcript view, focusing the input so
+    /// the user can immediately type.
+    pub fn open_session(&mut self, id: &str) {
+        self.active_session = Some(id.to_string());
+        self.transcript.clear();
+        self.streaming = None;
+        self.pending = None;
+        self.pending_plan = None;
+        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+            self.selected = i;
+        }
+        self.focus = Focus::Input;
+    }
+
     /// Apply a server message to the state. Only events for the active session mutate
     /// the transcript. Returns any [`ClientMessage`] the update wants to send back.
     pub fn on_server_message(&mut self, msg: ServerMessage) -> Option<ClientMessage> {
@@ -294,5 +316,92 @@ mod tests {
             },
         ));
         assert!(app.transcript.is_empty());
+    }
+
+    #[test]
+    fn approval_flow_sets_card_and_resolves_to_commands() {
+        let mut app = App::new(vec![]);
+        app.active_session = Some("s1".into());
+        app.on_server_message(env(
+            "s1",
+            Event::ToolApprovalRequired {
+                call_id: "c1".into(),
+                summary: "Write file".into(),
+                preview: None,
+                reversibility: harness_proto::Reversibility::HardToReverse,
+                expires_at: "2026-08-06T00:05:00Z".into(),
+            },
+        ));
+        assert!(app.pending.is_some(), "approval card must be raised");
+
+        // "always allow" resolves to Approve{always:true} for the right call.
+        match app.resolve_pending(true, true) {
+            Some(ClientMessage::Approve {
+                call_id, always, ..
+            }) => {
+                assert_eq!(call_id, "c1");
+                assert!(always);
+            }
+            other => panic!("expected Approve, got {other:?}"),
+        }
+        assert!(app.pending.is_none(), "card cleared after resolving");
+
+        // A denial with note-less deny.
+        app.on_server_message(env(
+            "s1",
+            Event::ToolApprovalRequired {
+                call_id: "c2".into(),
+                summary: "x".into(),
+                preview: None,
+                reversibility: harness_proto::Reversibility::Reversible,
+                expires_at: "2026-08-06T00:05:00Z".into(),
+            },
+        ));
+        assert!(matches!(
+            app.resolve_pending(false, false),
+            Some(ClientMessage::Deny { call_id, .. }) if call_id == "c2"
+        ));
+    }
+
+    #[test]
+    fn plan_flow_sets_pending_and_resolves() {
+        let mut app = App::new(vec![]);
+        app.active_session = Some("s1".into());
+        app.on_server_message(env(
+            "s1",
+            Event::PlanProposed {
+                plan_id: "p1".into(),
+                steps: vec![],
+            },
+        ));
+        assert_eq!(app.pending_plan.as_deref(), Some("p1"));
+        assert!(matches!(
+            app.resolve_plan(true),
+            Some(ClientMessage::ResolvePlan { plan_id, approve, .. }) if plan_id == "p1" && approve
+        ));
+        assert!(app.pending_plan.is_none());
+    }
+
+    #[test]
+    fn open_session_focuses_input_and_selects() {
+        let rows = vec![
+            SessionRow {
+                id: "a".into(),
+                title: "A".into(),
+                provider: "mock".into(),
+                last_activity: "".into(),
+            },
+            SessionRow {
+                id: "b".into(),
+                title: "B".into(),
+                provider: "mock".into(),
+                last_activity: "".into(),
+            },
+        ];
+        let mut app = App::new(rows);
+        app.open_session("b");
+        assert_eq!(app.active_session.as_deref(), Some("b"));
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.focus, Focus::Input);
     }
 }

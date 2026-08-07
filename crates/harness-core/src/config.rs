@@ -92,6 +92,11 @@ pub struct ProviderConfig {
     /// Base URL override (proxies, self-hosted, Ollama, OpenRouter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// For the CLI backends (`claude_cli` / `codex_cli`): the binary to spawn. Defaults
+    /// to `claude` / `codex` on PATH. Auth is inherited from that CLI's own login —
+    /// the harness never handles the subscription token (design doc §3.2 family B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Kill-switch: a disabled provider is treated as absent (design doc §3 policy note).
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -109,6 +114,11 @@ pub enum ProviderKind {
     Anthropic,
     /// OpenAI-compatible endpoint (OpenAI, OpenRouter, Groq, Ollama, …).
     OpenAiCompatible,
+    /// Delegated: drive the official Claude Code CLI (`claude`) as a subprocess. Uses
+    /// the CLI's own login — the subscription path (design doc §3.2 family B).
+    ClaudeCli,
+    /// Delegated: drive OpenAI's Codex CLI (`codex`) as a subprocess.
+    CodexCli,
     /// A deterministic in-process provider used for tests and offline demos.
     Mock,
 }
@@ -147,6 +157,7 @@ impl Config {
                 model: "mock-1".to_string(),
                 api_key_env: None,
                 base_url: None,
+                command: None,
                 enabled: true,
             }],
             roles: RoleMap {
