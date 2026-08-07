@@ -193,18 +193,57 @@ pub async fn preset_requirements(
     })))
 }
 
-/// Pairing — scaffolded (design doc §8). Returns 501 until the device-token flow lands.
-pub async fn pair_start() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        "pairing lands in M4 (design doc §8)",
-    )
+/// `POST /v1/pair/start` — mint a one-time 8-digit pairing code (5-min TTL, §8). Only
+/// the code's hash is stored. Normally invoked via `harnessd pair`, but exposed for
+/// clients that drive their own "add device" flow.
+pub async fn pair_start(State(st): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let code = crate::auth::generate_code();
+    let expires_at = (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    st.runtime
+        .store()
+        .add_pairing_code(&crate::auth::hash(&code), &expires_at)?;
+    Ok(Json(serde_json::json!({
+        "code": code,
+        "expires_at": expires_at,
+    })))
 }
-pub async fn pair_complete() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        "pairing lands in M4 (design doc §8)",
-    )
+
+#[derive(Deserialize)]
+pub struct PairCompleteBody {
+    code: String,
+    #[serde(default = "default_device_name")]
+    device_name: String,
+}
+fn default_device_name() -> String {
+    "device".to_string()
+}
+
+/// `POST /v1/pair/complete` — exchange a valid pairing code for a long-lived device
+/// token (§8). The code is consumed (single-use); only the token's hash is stored, so
+/// the token value is returned exactly once here and never recoverable afterward.
+pub async fn pair_complete(
+    State(st): State<AppState>,
+    Json(body): Json<PairCompleteBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let ok = st
+        .runtime
+        .store()
+        .consume_pairing_code(&crate::auth::hash(&body.code), &now)?;
+    if !ok {
+        return Err(
+            harness_core::CoreError::Config("invalid or expired pairing code".into()).into(),
+        );
+    }
+    let token = crate::auth::random_hex(32);
+    st.runtime
+        .store()
+        .add_device(&crate::auth::hash(&token), &body.device_name)?;
+    Ok(Json(serde_json::json!({ "device_token": token })))
 }
 
 /// Maps a [`harness_core::CoreError`] onto an HTTP response with a stable code.

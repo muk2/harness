@@ -64,7 +64,7 @@ async fn connection(socket: WebSocket, st: AppState) {
         return;
     }
 
-    if !st.auth.accepts(hello.device_token.as_deref()) {
+    if !st.accepts_token(hello.device_token.as_deref()) {
         let _ = send(
             &mut sink,
             &ServerMessage::Error {
