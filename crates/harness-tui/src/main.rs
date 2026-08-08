@@ -100,6 +100,8 @@ async fn run_script(endpoint: Endpoint, message: &str) -> Result<()> {
 /// async REST calls, so the interactive loop (not the sync key handler) runs them.
 enum Action {
     Send(ClientMessage),
+    /// Several commands to send in order (e.g. toggle auto-approve + clear a pending card).
+    SendMany(Vec<ClientMessage>),
     NewSession,
     /// Open the providers/settings screen (fetches the list first).
     OpenProviders,
@@ -166,6 +168,7 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                         dirty = true;
                         match handle_key(&mut app, key.code, key.modifiers) {
                             Some(Action::Send(cmd)) => { let _ = conn.outgoing.send(cmd); }
+                            Some(Action::SendMany(cmds)) => { for c in cmds { let _ = conn.outgoing.send(c); } }
                             Some(Action::NewSession) => {
                                 app.status = "creating session…".into();
                                 match rest.create_session("New session").await {
@@ -262,6 +265,16 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
     // Open the providers/settings screen (Ctrl-P).
     if code == KeyCode::Char('p') && mods.contains(KeyModifiers::CONTROL) {
         return Some(Action::OpenProviders);
+    }
+
+    // Toggle auto-approve / loop mode (Ctrl-A).
+    if code == KeyCode::Char('a') && mods.contains(KeyModifiers::CONTROL) {
+        let cmds = app.toggle_auto_approve();
+        return if cmds.is_empty() {
+            None
+        } else {
+            Some(Action::SendMany(cmds))
+        };
     }
 
     // Pending approval intercepts y/n/a (a = approve + always allow this tool/scope).

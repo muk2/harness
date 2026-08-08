@@ -231,6 +231,10 @@ async fn handle_client_msg(
                 .is_ok();
             send(sink, &ServerMessage::Ack { ok }).await?;
         }
+        ClientMessage::SetAutoApprove { session, enabled } => {
+            st.runtime.set_auto_approve(&session, enabled);
+            send(sink, &ServerMessage::Ack { ok: true }).await?;
+        }
     }
     Ok(())
 }

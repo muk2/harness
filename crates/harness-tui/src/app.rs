@@ -190,6 +190,9 @@ pub struct App {
     pub spinner: usize,
     /// Whether the help overlay is showing.
     pub show_help: bool,
+    /// Auto-approve ("loop") mode for the active session — approve-class tools run
+    /// without prompting.
+    pub auto_approve: bool,
 }
 
 impl App {
@@ -215,7 +218,31 @@ impl App {
             key_buffer: String::new(),
             spinner: 0,
             show_help: false,
+            auto_approve: false,
         }
+    }
+
+    /// Toggle auto-approve for the active session; returns the command to send (and, if a
+    /// card is currently pending, approves it so you're not left with a stale prompt).
+    pub fn toggle_auto_approve(&mut self) -> Vec<ClientMessage> {
+        let Some(session) = self.active_session.clone() else {
+            return Vec::new();
+        };
+        self.auto_approve = !self.auto_approve;
+        let mut cmds = vec![ClientMessage::SetAutoApprove {
+            session: session.clone(),
+            enabled: self.auto_approve,
+        }];
+        if self.auto_approve {
+            if let Some(card) = self.pending.take() {
+                cmds.push(ClientMessage::Approve {
+                    session,
+                    call_id: card.call_id,
+                    always: false,
+                });
+            }
+        }
+        cmds
     }
 
     /// Whether the agent is mid-turn (drives the spinner + a redraw on tick).
@@ -271,6 +298,7 @@ impl App {
         self.streaming = None;
         self.pending = None;
         self.pending_plan = None;
+        self.auto_approve = false; // per-session; re-toggle in the new session if wanted
         if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
             self.selected = i;
         }
@@ -687,6 +715,34 @@ mod tests {
             format_tool_call("github.create_pr", &serde_json::json!({"x": 1}))
                 .starts_with("github.create_pr")
         );
+    }
+
+    #[test]
+    fn toggle_auto_approve_emits_command_and_clears_pending() {
+        let mut app = App::new(vec![]);
+        app.active_session = Some("s1".into());
+        // With a card pending, turning auto-approve ON also approves the current call.
+        app.pending = Some(ApprovalCard {
+            call_id: "c1".into(),
+            summary: "x".into(),
+            reversibility: "Reversible".into(),
+        });
+        let cmds = app.toggle_auto_approve();
+        assert!(app.auto_approve);
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, ClientMessage::SetAutoApprove { enabled: true, .. })));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, ClientMessage::Approve { call_id, .. } if call_id == "c1")));
+        assert!(app.pending.is_none());
+        // Toggling off just sends the disable command.
+        let cmds = app.toggle_auto_approve();
+        assert!(!app.auto_approve);
+        assert!(matches!(
+            cmds.as_slice(),
+            [ClientMessage::SetAutoApprove { enabled: false, .. }]
+        ));
     }
 
     #[test]
