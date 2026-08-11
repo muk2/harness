@@ -38,6 +38,24 @@ pub struct ProviderTemplate {
     pub needs_key: bool,
 }
 
+/// Candidate models to cycle through per provider kind (press `m` in the provider list).
+/// Not exhaustive — a starting set; the config accepts any model string.
+pub fn models_for_kind(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "claude_cli" => &["sonnet", "opus", "haiku"],
+        "anthropic" => &["claude-opus-4-8", "claude-sonnet-4-5", "claude-haiku-4-5"],
+        "codex_cli" => &["gpt-5-codex", "gpt-5", "o4-mini"],
+        "openai_compatible" => &[
+            "gpt-4o",
+            "gpt-4o-mini",
+            "o3-mini",
+            "llama3.1",
+            "openai/gpt-4o",
+        ],
+        _ => &[],
+    }
+}
+
 /// The built-in provider templates offered by the Add menu.
 pub fn provider_templates() -> Vec<ProviderTemplate> {
     vec![
@@ -259,6 +277,14 @@ impl App {
             .map(|s| s.provider.as_str())
     }
 
+    /// Refresh the provider list in place (keeps the screen + clamps the selection).
+    pub fn set_providers(&mut self, rows: Vec<ProviderRow>) {
+        self.providers = rows;
+        if self.prov_sel >= self.providers.len() {
+            self.prov_sel = self.providers.len().saturating_sub(1);
+        }
+    }
+
     /// Enter the providers screen with a fresh list.
     pub fn open_providers(&mut self, rows: Vec<ProviderRow>) {
         self.providers = rows;
@@ -275,6 +301,22 @@ impl App {
     /// The template currently highlighted in the Add menu.
     pub fn selected_template(&self) -> Option<ProviderTemplate> {
         provider_templates().into_iter().nth(self.add_sel)
+    }
+
+    /// Cycle the selected provider to the next model for its kind. Returns
+    /// `(id, kind, next_model)` to persist, or `None` if the kind has no candidates.
+    pub fn cycle_selected_model(&self) -> Option<(String, String, String)> {
+        let p = self.providers.get(self.prov_sel)?;
+        let models = models_for_kind(&p.kind);
+        if models.is_empty() {
+            return None;
+        }
+        let idx = models
+            .iter()
+            .position(|m| *m == p.model)
+            .unwrap_or(usize::MAX);
+        let next = models[idx.wrapping_add(1) % models.len()];
+        Some((p.id.clone(), p.kind.clone(), next.to_string()))
     }
 
     /// The id of the currently selected session in the list, if any.
@@ -624,12 +666,14 @@ mod tests {
         let rows = vec![
             ProviderRow {
                 id: "mock".into(),
+                kind: "mock".into(),
                 model: "m".into(),
                 has_key: true,
                 is_main: true,
             },
             ProviderRow {
                 id: "anthropic".into(),
+                kind: "anthropic".into(),
                 model: "opus".into(),
                 has_key: false,
                 is_main: false,
@@ -649,6 +693,22 @@ mod tests {
         // The subscription template needs no key.
         app.add_sel = 0;
         assert!(!app.selected_template().unwrap().needs_key);
+    }
+
+    #[test]
+    fn cycle_model_advances_within_kind() {
+        let mut app = App::new(vec![]);
+        app.open_providers(vec![ProviderRow {
+            id: "claude-sub".into(),
+            kind: "claude_cli".into(),
+            model: "sonnet".into(),
+            has_key: false,
+            is_main: true,
+        }]);
+        let (id, kind, model) = app.cycle_selected_model().unwrap();
+        assert_eq!(id, "claude-sub");
+        assert_eq!(kind, "claude_cli");
+        assert_eq!(model, "opus"); // sonnet → opus (next in the claude_cli list)
     }
 
     #[test]

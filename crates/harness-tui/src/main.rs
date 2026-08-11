@@ -116,6 +116,12 @@ enum Action {
         command: Option<String>,
         api_key: Option<String>,
     },
+    /// Change a provider's model in place (no new session); refresh the list.
+    UpdateModel {
+        id: String,
+        kind: String,
+        model: String,
+    },
 }
 
 /// Interactive ratatui mode.
@@ -217,6 +223,15 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                                     Err(e) => app.status = format!("add {id} failed: {e}"),
                                 }
                             }
+                            Some(Action::UpdateModel { id, kind, model }) => {
+                                match rest.add_provider(&id, &kind, &model, None, None, None).await {
+                                    Ok(()) => {
+                                        app.set_providers(rest.list_providers().await.unwrap_or_default());
+                                        app.status = format!("{id} → {model}");
+                                    }
+                                    Err(e) => app.status = format!("set model failed: {e}"),
+                                }
+                            }
                             None => {}
                         }
                     }
@@ -252,7 +267,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
         app.show_help = false;
         return None;
     }
-    if code == KeyCode::Char('?') && app.input.is_empty() {
+    if code == KeyCode::F(1) || (code == KeyCode::Char('?') && app.input.is_empty()) {
         app.show_help = true;
         return None;
     }
@@ -361,6 +376,10 @@ fn handle_provider_key(app: &mut App, code: KeyCode) -> Option<Action> {
                 app.add_sel = 0;
                 None
             }
+            // Cycle the selected provider's model (m).
+            KeyCode::Char('m') => app
+                .cycle_selected_model()
+                .map(|(id, kind, model)| Action::UpdateModel { id, kind, model }),
             KeyCode::Enter => app.selected_provider_id().map(Action::UseProvider),
             _ => None,
         },

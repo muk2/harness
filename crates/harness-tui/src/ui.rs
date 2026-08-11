@@ -68,7 +68,7 @@ fn draw_providers(f: &mut Frame, app: &App) {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "[Enter] use   [n] add provider   [Esc] back",
+                "[Enter] use   [m] cycle model   [n] add provider   [Esc] back",
                 Style::default().fg(Color::Cyan),
             )));
             ("providers", lines)
