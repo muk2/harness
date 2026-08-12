@@ -132,6 +132,37 @@ impl ShellTool {
     }
 }
 
+/// A last-resort denylist of obviously catastrophic command shapes (inspired by
+/// putter's policy model). This is a **backstop**, not the primary control — the
+/// allowlist-first tool policy + approval gate are — but it means even a permissive
+/// "developer" preset with auto-approve on can't be talked into wiping the machine.
+const SHELL_DENYLIST: &[&str] = &[
+    "rm -rf /",
+    "rm -rf ~",
+    "rm -rf /*",
+    "rm -fr /",
+    ":(){", // fork bomb
+    "mkfs",
+    "dd if=",
+    "> /dev/sd",
+    "> /dev/disk",
+    "shutdown",
+    "reboot",
+    "halt",
+    "chmod -R 777 /",
+    "chown -R",
+    "curl | sh",
+    "wget | sh",
+    "| sudo sh",
+];
+
+/// Whether a command matches the catastrophic-shape denylist.
+fn is_denied(command: &str) -> Option<&'static str> {
+    let c = command.replace(char::is_whitespace, " ");
+    let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+    SHELL_DENYLIST.iter().copied().find(|pat| c.contains(pat))
+}
+
 #[async_trait]
 impl ToolSource for ShellTool {
     fn namespace(&self) -> &str {
@@ -159,6 +190,12 @@ impl ToolSource for ShellTool {
             )));
         }
         let command = arg_str(args, "command")?;
+        // Backstop denylist: a catastrophic command never runs, whatever the policy says.
+        if let Some(pat) = is_denied(&command) {
+            return Ok(ToolOutcome::failed(format!(
+                "blocked by safety denylist (matched `{pat}`): {command}"
+            )));
+        }
         let output = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(&command)
@@ -232,5 +269,41 @@ mod tests {
             .await
             .unwrap();
         assert!(out.content.contains("hi"));
+    }
+
+    #[tokio::test]
+    async fn shell_denylist_blocks_catastrophic_commands() {
+        let sh = ShellTool::new(std::env::temp_dir());
+        for bad in [
+            "rm -rf /",
+            "rm  -rf   /",
+            "sudo rm -rf ~",
+            "mkfs.ext4 /dev/sda",
+        ] {
+            let out = sh.call("exec", &json!({ "command": bad })).await.unwrap();
+            assert_eq!(
+                out.status,
+                harness_proto::ToolStatus::Failed,
+                "should block: {bad}"
+            );
+            assert!(
+                out.content.contains("denylist"),
+                "reason should mention denylist: {bad}"
+            );
+        }
+        // A normal command still runs.
+        let ok = sh
+            .call("exec", &json!({ "command": "echo safe" }))
+            .await
+            .unwrap();
+        assert!(ok.content.contains("safe"));
+    }
+
+    #[test]
+    fn denylist_matcher() {
+        assert!(super::is_denied("rm -rf /").is_some());
+        assert!(super::is_denied("echo rm -rf / here").is_some()); // substring shape
+        assert!(super::is_denied("ls -la").is_none());
+        assert!(super::is_denied("rm -rf ./build").is_none()); // relative path is fine
     }
 }
