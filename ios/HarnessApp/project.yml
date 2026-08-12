@@ -36,6 +36,9 @@ targets:
         GENERATE_INFOPLIST_FILE: true
         INFOPLIST_KEY_UILaunchScreen_Generation: true
         TARGETED_DEVICE_FAMILY: "1,2"
+        # Only standard TLS (exempt) — declares export-compliance so TestFlight
+        # builds don't stall on the "Missing Compliance" prompt.
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: "NO"
 
   HarnessAppTests:
     type: bundle.unit-test
