@@ -304,6 +304,15 @@ public final class DaemonClient: ObservableObject {
             self.usage = usage
         case .sessionError(let code, let message, _):
             transcript.append(TranscriptLine(id: seq, kind: .error, text: "\(code): \(message)"))
+        case .trustUpdated(let tool, let scope, let cls, _):
+            transcript.append(TranscriptLine(id: seq, kind: .tool,
+                                             text: "Trust updated: \(tool) [\(scope)] → \(cls)"))
+        case .planProposed(let planId, let steps):
+            transcript.append(TranscriptLine(id: seq, kind: .tool,
+                                             text: "Plan proposed (\(planId)): \(steps.count) step(s)"))
+        case .planResolved(let planId, let approved, _):
+            transcript.append(TranscriptLine(id: seq, kind: .tool,
+                                             text: "Plan \(approved ? "approved" : "rejected") (\(planId))"))
         case .unknown:
             break // forward compatibility: ignore
         }
@@ -326,8 +335,9 @@ public final class DaemonClient: ObservableObject {
     // MARK: - Convenience commands
 
     /// Approve a pending tool call and optimistically clear its prompt.
-    public func approve(session: String, callId: String) {
-        send(.approve(session: session, callId: callId))
+    /// Pass `always: true` to grant progressive trust (auto-approve this tool next time).
+    public func approve(session: String, callId: String, always: Bool = false) {
+        send(.approve(session: session, callId: callId, always: always))
         resolveApproval(callId: callId)
     }
 
