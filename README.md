@@ -232,6 +232,13 @@ harnessd doctor                       # confirms the CLI is on PATH
 harnessd serve
 ```
 
+> **Making the subscription actually run tools:** toggle **auto-approve** (Ctrl-A in the
+> TUI) on a `claude_cli`/`codex_cli` session — the daemon then invokes the CLI with
+> `--dangerously-skip-permissions` (Codex: `--dangerously-bypass-approvals-and-sandbox`)
+> so it runs its own tools without an interactive prompt (which our non-interactive call
+> can't answer). With auto-approve off, the CLI uses its default safe permissions and
+> will decline tools it can't get approval for. (`extra_args` still lets you tune this.)
+>
 > **Delegated-mode caveat (important):** in `claude_cli` / `codex_cli` mode the CLI runs
 > **its own** tools under its own permission system — the harness's approval cards do
 > **not** gate them, and because the harness invokes the CLI non-interactively the CLI

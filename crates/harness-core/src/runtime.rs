@@ -555,6 +555,8 @@ impl Runtime {
             let mut req = CompletionRequest::chat(pconfig.model.clone(), messages.clone())
                 .with_tools(catalog.clone());
             req.system = Some(BASE_SYSTEM_PROMPT.to_string());
+            // Auto-approve ("loop") also grants delegated CLIs autonomy to run their tools.
+            req.autonomous = self.inner.auto_approve.lock().unwrap().contains(session);
 
             let mut stream = provider.complete(req).await?;
             let mut assistant_text = String::new();
