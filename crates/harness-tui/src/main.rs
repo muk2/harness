@@ -311,6 +311,35 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
         }
     }
 
+    // Transcript scrolling — read back through history (PgUp/PgDn, Home/End, Ctrl-U/D).
+    match code {
+        KeyCode::PageUp => {
+            app.scroll_up(10);
+            return None;
+        }
+        KeyCode::PageDown => {
+            app.scroll_down(10);
+            return None;
+        }
+        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+            app.scroll_up(5);
+            return None;
+        }
+        KeyCode::Char('d') if mods.contains(KeyModifiers::CONTROL) => {
+            app.scroll_down(5);
+            return None;
+        }
+        KeyCode::Home if app.input.is_empty() => {
+            app.scroll_to_top();
+            return None;
+        }
+        KeyCode::End if app.input.is_empty() => {
+            app.scroll_to_bottom();
+            return None;
+        }
+        _ => {}
+    }
+
     // New session (Ctrl-N) — the interactive loop performs the REST create.
     if code == KeyCode::Char('n') && mods.contains(KeyModifiers::CONTROL) {
         return Some(Action::NewSession);

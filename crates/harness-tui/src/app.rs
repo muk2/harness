@@ -211,6 +211,9 @@ pub struct App {
     /// Auto-approve ("loop") mode for the active session — approve-class tools run
     /// without prompting.
     pub auto_approve: bool,
+    /// How many lines the transcript is scrolled **up from the bottom** (0 = follow the
+    /// latest). Lets you read back through history.
+    pub transcript_scroll: usize,
 }
 
 impl App {
@@ -237,7 +240,25 @@ impl App {
             spinner: 0,
             show_help: false,
             auto_approve: false,
+            transcript_scroll: 0,
         }
+    }
+
+    /// Scroll the transcript up (toward older messages).
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.transcript_scroll = self.transcript_scroll.saturating_add(lines);
+    }
+    /// Scroll toward the latest; 0 = following the bottom.
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.transcript_scroll = self.transcript_scroll.saturating_sub(lines);
+    }
+    /// Jump to the very top (clamped in the renderer).
+    pub fn scroll_to_top(&mut self) {
+        self.transcript_scroll = usize::MAX;
+    }
+    /// Jump back to the latest and resume following.
+    pub fn scroll_to_bottom(&mut self) {
+        self.transcript_scroll = 0;
     }
 
     /// Toggle auto-approve for the active session; returns the command to send (and, if a
@@ -341,6 +362,7 @@ impl App {
         self.pending = None;
         self.pending_plan = None;
         self.auto_approve = false; // per-session; re-toggle in the new session if wanted
+        self.transcript_scroll = 0;
         if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
             self.selected = i;
         }
@@ -516,6 +538,7 @@ impl App {
         if content.trim().is_empty() {
             return None;
         }
+        self.transcript_scroll = 0; // jump to bottom so you see your message + the reply
         Some(ClientMessage::SendMessage { session, content })
     }
 
@@ -803,6 +826,28 @@ mod tests {
             cmds.as_slice(),
             [ClientMessage::SetAutoApprove { enabled: false, .. }]
         ));
+    }
+
+    #[test]
+    fn transcript_scroll_state() {
+        let mut app = App::new(vec![]);
+        assert_eq!(app.transcript_scroll, 0); // follows bottom
+        app.scroll_up(10);
+        assert_eq!(app.transcript_scroll, 10);
+        app.scroll_down(3);
+        assert_eq!(app.transcript_scroll, 7);
+        app.scroll_down(100); // saturates at 0
+        assert_eq!(app.transcript_scroll, 0);
+        app.scroll_to_top();
+        assert_eq!(app.transcript_scroll, usize::MAX);
+        app.scroll_to_bottom();
+        assert_eq!(app.transcript_scroll, 0);
+        // Sending a message jumps back to the bottom.
+        app.active_session = Some("s1".into());
+        app.input = "hello".into();
+        app.scroll_up(5);
+        let _ = app.submit_input();
+        assert_eq!(app.transcript_scroll, 0);
     }
 
     #[test]

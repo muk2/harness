@@ -4,12 +4,32 @@ use crate::app::{App, Focus, Line as TLine, ProviderMode, Screen};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
+/// Max visible rows the input box grows to before it scrolls internally.
+const INPUT_MAX_ROWS: usize = 8;
+
+/// Number of wrapped rows `text` needs at `width` columns (min 1), counting newlines.
+fn wrapped_rows(text: &str, width: usize) -> usize {
+    let w = width.max(1);
+    let mut rows = 0usize;
+    for line in text.split('\n') {
+        let chars = line.chars().count();
+        rows += (chars / w) + 1; // at least one row per logical line
+    }
+    rows.max(1)
+}
+
 pub fn draw(f: &mut Frame, app: &App) {
+    // The input box grows with what you're typing (up to a cap) so long messages stay
+    // readable instead of scrolling off a one-line box.
+    let inner_w = f.area().width.saturating_sub(2) as usize;
+    let input_rows = wrapped_rows(&app.input, inner_w).min(INPUT_MAX_ROWS);
+    let input_h = (input_rows + 2) as u16; // + borders
+
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
-            Constraint::Length(3),
+            Constraint::Length(input_h),
             Constraint::Length(1),
         ])
         .split(f.area());
@@ -242,15 +262,32 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         ]));
     }
 
-    let title = match &app.active_session {
-        Some(id) => format!(" transcript · {id} "),
-        None => " transcript (open a session) ".to_string(),
-    };
-    // Keep the tail visible.
+    // Compute total *wrapped* rows so the tail is fully visible and scrolling is accurate.
+    let inner_w = area.width.saturating_sub(2) as usize;
     let height = area.height.saturating_sub(2) as usize;
-    let scroll = lines.len().saturating_sub(height) as u16;
+    let total_rows: usize = lines.iter().map(|l| (l.width() / inner_w.max(1)) + 1).sum();
+    let base = total_rows.saturating_sub(height); // bottom-following offset
+    let user = app.transcript_scroll.min(base); // clamp "scrolled up" amount
+    let scroll = (base - user) as u16;
+
+    let scrolled = user > 0;
+    let title = match (&app.active_session, scrolled) {
+        (Some(id), false) => format!(" transcript · {id}  (PgUp/PgDn scroll) "),
+        (Some(id), true) => format!(" transcript · {id}  ↑ scrolled · End→bottom "),
+        (None, _) => " transcript (open a session) ".to_string(),
+    };
+    let border = if scrolled {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
     let para = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border))
+                .title(title),
+        )
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     f.render_widget(para, area);
@@ -263,20 +300,36 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
     } else {
         Color::DarkGray
     };
-    let content = if app.active_session.is_some() {
+    let has_session = app.active_session.is_some();
+    let content = if has_session {
         app.input.clone()
     } else {
         "open a session to chat".to_string()
     };
-    let para = Paragraph::new(content).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border))
-            .title(" message (Enter send · Tab focus · ^C quit) "),
-    );
+
+    let inner_w = area.width.saturating_sub(2).max(1) as usize;
+    let inner_h = area.height.saturating_sub(2).max(1) as usize;
+    // Cursor is after the last char; compute its wrapped (row, col).
+    let chars = app.input.chars().count();
+    let cur_row = chars / inner_w;
+    let cur_col = chars % inner_w;
+    // When the text is taller than the box, scroll so the cursor row stays visible.
+    let total_rows = wrapped_rows(&content, inner_w);
+    let vscroll = total_rows.saturating_sub(inner_h) as u16;
+
+    let para = Paragraph::new(content)
+        .wrap(Wrap { trim: false })
+        .scroll((vscroll, 0))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border))
+                .title(" message (Enter send · Tab focus · ^C quit) "),
+        );
     f.render_widget(para, area);
-    if focused && app.active_session.is_some() {
-        f.set_cursor_position((area.x + 1 + app.input.len() as u16, area.y + 1));
+    if focused && has_session {
+        let vis_row = (cur_row as u16).saturating_sub(vscroll);
+        f.set_cursor_position((area.x + 1 + cur_col as u16, area.y + 1 + vis_row));
     }
 }
 
@@ -313,6 +366,7 @@ fn draw_help(f: &mut Frame) {
         ("Ctrl-P", "providers & settings (add key / model)"),
         ("Tab", "switch focus (sessions ↔ input)"),
         ("↑ / ↓", "move selection"),
+        ("PgUp/PgDn", "scroll transcript · Home/End = top/bottom"),
         ("y / a / n", "approve / always-allow / deny a tool"),
         ("Ctrl-A", "toggle auto-approve (loop) mode"),
         ("p / x", "approve / deny a plan"),
