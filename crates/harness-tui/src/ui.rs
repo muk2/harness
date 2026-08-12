@@ -68,7 +68,7 @@ fn draw_providers(f: &mut Frame, app: &App) {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "[Enter] use   [n] add provider   [Esc] back",
+                "[Enter] use   [m] cycle model   [n] add provider   [Esc] back",
                 Style::default().fg(Color::Cyan),
             )));
             ("providers", lines)
@@ -290,9 +290,14 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     } else {
         String::new()
     };
+    let auto = if app.auto_approve {
+        "AUTO-APPROVE · "
+    } else {
+        ""
+    };
     let text = format!(
-        " {busy}{} · model: {} · {} · ^P providers · ? help ",
-        app.status, provider, app.usage
+        " {busy}{} · model: {} · {}{} · ^P providers · ^A auto · ? help ",
+        app.status, provider, auto, app.usage
     );
     let para = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan));
     f.render_widget(para, area);
@@ -309,6 +314,7 @@ fn draw_help(f: &mut Frame) {
         ("Tab", "switch focus (sessions ↔ input)"),
         ("↑ / ↓", "move selection"),
         ("y / a / n", "approve / always-allow / deny a tool"),
+        ("Ctrl-A", "toggle auto-approve (loop) mode"),
         ("p / x", "approve / deny a plan"),
         ("?", "toggle this help"),
         ("Ctrl-C", "quit"),

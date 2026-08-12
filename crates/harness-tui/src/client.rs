@@ -99,6 +99,8 @@ impl Endpoint {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ProviderRow {
     pub id: String,
+    #[serde(default)]
+    pub kind: String,
     pub model: String,
     #[serde(default)]
     pub has_key: bool,

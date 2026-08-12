@@ -129,6 +129,10 @@ pub struct CompletionRequest {
     pub temperature: Option<f32>,
     /// Tools offered to the model this turn (M2). Empty = plain chat.
     pub tools: Vec<crate::tool::ToolSpec>,
+    /// The session is in auto-approve ("loop") mode. For delegated CLI backends this
+    /// lets the vendor CLI run its own tools without its interactive permission prompt
+    /// (which can't be answered from our non-interactive invocation).
+    pub autonomous: bool,
 }
 
 impl CompletionRequest {
@@ -141,6 +145,7 @@ impl CompletionRequest {
             max_tokens: 4096,
             temperature: None,
             tools: Vec::new(),
+            autonomous: false,
         }
     }
 

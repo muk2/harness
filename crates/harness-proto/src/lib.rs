@@ -376,6 +376,9 @@ pub enum ClientMessage {
     },
     /// Cancel the in-flight turn.
     CancelTurn { session: String },
+    /// Toggle auto-approve ("loop") mode for a session: while on, `approve`-class tool
+    /// calls run without prompting. `forbid` is still blocked — structural safety holds.
+    SetAutoApprove { session: String, enabled: bool },
 }
 
 // ---------------------------------------------------------------------------

@@ -511,6 +511,8 @@ public enum ClientMessage: Codable, Equatable, Sendable {
     case cancelTurn(session: String)
     /// Resolve a proposed plan (batch approval).
     case resolvePlan(session: String, planId: String, approve: Bool, note: String?)
+    /// Toggle auto-approve ("loop") mode for a session.
+    case setAutoApprove(session: String, enabled: Bool)
 
     private enum CodingKeys: String, CodingKey {
         case type, session
@@ -521,6 +523,7 @@ public enum ClientMessage: Codable, Equatable, Sendable {
         case always
         case planId = "plan_id"
         case approve
+        case enabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -558,6 +561,10 @@ public enum ClientMessage: Codable, Equatable, Sendable {
                 planId: try c.decode(String.self, forKey: .planId),
                 approve: try c.decode(Bool.self, forKey: .approve),
                 note: try c.decodeIfPresent(String.self, forKey: .note))
+        case "set_auto_approve":
+            self = .setAutoApprove(
+                session: try c.decode(String.self, forKey: .session),
+                enabled: try c.decode(Bool.self, forKey: .enabled))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type, in: c,
@@ -601,6 +608,10 @@ public enum ClientMessage: Codable, Equatable, Sendable {
             try c.encode(planId, forKey: .planId)
             try c.encode(approve, forKey: .approve)
             try c.encodeIfPresent(note, forKey: .note)
+        case .setAutoApprove(let session, let enabled):
+            try c.encode("set_auto_approve", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(enabled, forKey: .enabled)
         }
     }
 }

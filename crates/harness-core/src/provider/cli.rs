@@ -83,8 +83,10 @@ pub fn is_on_path(command: &str) -> bool {
 
 impl CliProvider {
     /// Build the argv (excluding the program) for a given prompt. A non-empty `model`
-    /// is passed through with `--model` so per-role routing still selects the model.
-    fn args(&self, prompt: &str) -> Vec<String> {
+    /// is passed through with `--model`. When `autonomous` (the session's auto-approve
+    /// mode), a flag is added so the CLI runs its own tools without an interactive
+    /// permission prompt — which our non-interactive invocation can't answer.
+    fn args(&self, prompt: &str, autonomous: bool) -> Vec<String> {
         let mut v = match self.kind {
             CliKind::ClaudeCode => vec![
                 "-p".into(),
@@ -98,6 +100,12 @@ impl CliProvider {
         if !self.model.is_empty() {
             v.push("--model".into());
             v.push(self.model.clone());
+        }
+        if autonomous {
+            match self.kind {
+                CliKind::ClaudeCode => v.push("--dangerously-skip-permissions".into()),
+                CliKind::Codex => v.push("--dangerously-bypass-approvals-and-sandbox".into()),
+            }
         }
         v.extend(self.extra_args.iter().cloned());
         v
@@ -150,7 +158,7 @@ impl Provider for CliProvider {
     ) -> Result<BoxStream<'static, Result<ProviderEvent>>> {
         let prompt = build_prompt(&req);
         let mut child = tokio::process::Command::new(&self.command)
-            .args(self.args(&prompt))
+            .args(self.args(&prompt, req.autonomous))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -345,6 +353,22 @@ mod tests {
         let out = p.parse_line("hello from codex");
         assert!(matches!(&out[0], ProviderEvent::TextDelta(t) if t == "hello from codex\n"));
         assert!(p.parse_line("").is_empty());
+    }
+
+    #[test]
+    fn autonomous_adds_skip_permissions_for_claude() {
+        let p = CliProvider::new(
+            "x".into(),
+            "sonnet".into(),
+            "claude".into(),
+            CliKind::ClaudeCode,
+            vec![],
+        );
+        let plain = p.args("hi", false);
+        assert!(!plain.iter().any(|a| a == "--dangerously-skip-permissions"));
+        let auto = p.args("hi", true);
+        assert!(auto.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(auto.iter().any(|a| a == "--model") && auto.iter().any(|a| a == "sonnet"));
     }
 
     #[test]

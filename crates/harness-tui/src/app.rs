@@ -38,6 +38,24 @@ pub struct ProviderTemplate {
     pub needs_key: bool,
 }
 
+/// Candidate models to cycle through per provider kind (press `m` in the provider list).
+/// Not exhaustive — a starting set; the config accepts any model string.
+pub fn models_for_kind(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "claude_cli" => &["sonnet", "opus", "haiku"],
+        "anthropic" => &["claude-opus-4-8", "claude-sonnet-4-5", "claude-haiku-4-5"],
+        "codex_cli" => &["gpt-5-codex", "gpt-5", "o4-mini"],
+        "openai_compatible" => &[
+            "gpt-4o",
+            "gpt-4o-mini",
+            "o3-mini",
+            "llama3.1",
+            "openai/gpt-4o",
+        ],
+        _ => &[],
+    }
+}
+
 /// The built-in provider templates offered by the Add menu.
 pub fn provider_templates() -> Vec<ProviderTemplate> {
     vec![
@@ -190,6 +208,9 @@ pub struct App {
     pub spinner: usize,
     /// Whether the help overlay is showing.
     pub show_help: bool,
+    /// Auto-approve ("loop") mode for the active session — approve-class tools run
+    /// without prompting.
+    pub auto_approve: bool,
 }
 
 impl App {
@@ -215,7 +236,31 @@ impl App {
             key_buffer: String::new(),
             spinner: 0,
             show_help: false,
+            auto_approve: false,
         }
+    }
+
+    /// Toggle auto-approve for the active session; returns the command to send (and, if a
+    /// card is currently pending, approves it so you're not left with a stale prompt).
+    pub fn toggle_auto_approve(&mut self) -> Vec<ClientMessage> {
+        let Some(session) = self.active_session.clone() else {
+            return Vec::new();
+        };
+        self.auto_approve = !self.auto_approve;
+        let mut cmds = vec![ClientMessage::SetAutoApprove {
+            session: session.clone(),
+            enabled: self.auto_approve,
+        }];
+        if self.auto_approve {
+            if let Some(card) = self.pending.take() {
+                cmds.push(ClientMessage::Approve {
+                    session,
+                    call_id: card.call_id,
+                    always: false,
+                });
+            }
+        }
+        cmds
     }
 
     /// Whether the agent is mid-turn (drives the spinner + a redraw on tick).
@@ -230,6 +275,14 @@ impl App {
             .iter()
             .find(|s| s.id == id)
             .map(|s| s.provider.as_str())
+    }
+
+    /// Refresh the provider list in place (keeps the screen + clamps the selection).
+    pub fn set_providers(&mut self, rows: Vec<ProviderRow>) {
+        self.providers = rows;
+        if self.prov_sel >= self.providers.len() {
+            self.prov_sel = self.providers.len().saturating_sub(1);
+        }
     }
 
     /// Enter the providers screen with a fresh list.
@@ -248,6 +301,22 @@ impl App {
     /// The template currently highlighted in the Add menu.
     pub fn selected_template(&self) -> Option<ProviderTemplate> {
         provider_templates().into_iter().nth(self.add_sel)
+    }
+
+    /// Cycle the selected provider to the next model for its kind. Returns
+    /// `(id, kind, next_model)` to persist, or `None` if the kind has no candidates.
+    pub fn cycle_selected_model(&self) -> Option<(String, String, String)> {
+        let p = self.providers.get(self.prov_sel)?;
+        let models = models_for_kind(&p.kind);
+        if models.is_empty() {
+            return None;
+        }
+        let idx = models
+            .iter()
+            .position(|m| *m == p.model)
+            .unwrap_or(usize::MAX);
+        let next = models[idx.wrapping_add(1) % models.len()];
+        Some((p.id.clone(), p.kind.clone(), next.to_string()))
     }
 
     /// The id of the currently selected session in the list, if any.
@@ -271,6 +340,7 @@ impl App {
         self.streaming = None;
         self.pending = None;
         self.pending_plan = None;
+        self.auto_approve = false; // per-session; re-toggle in the new session if wanted
         if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
             self.selected = i;
         }
@@ -596,12 +666,14 @@ mod tests {
         let rows = vec![
             ProviderRow {
                 id: "mock".into(),
+                kind: "mock".into(),
                 model: "m".into(),
                 has_key: true,
                 is_main: true,
             },
             ProviderRow {
                 id: "anthropic".into(),
+                kind: "anthropic".into(),
                 model: "opus".into(),
                 has_key: false,
                 is_main: false,
@@ -621,6 +693,22 @@ mod tests {
         // The subscription template needs no key.
         app.add_sel = 0;
         assert!(!app.selected_template().unwrap().needs_key);
+    }
+
+    #[test]
+    fn cycle_model_advances_within_kind() {
+        let mut app = App::new(vec![]);
+        app.open_providers(vec![ProviderRow {
+            id: "claude-sub".into(),
+            kind: "claude_cli".into(),
+            model: "sonnet".into(),
+            has_key: false,
+            is_main: true,
+        }]);
+        let (id, kind, model) = app.cycle_selected_model().unwrap();
+        assert_eq!(id, "claude-sub");
+        assert_eq!(kind, "claude_cli");
+        assert_eq!(model, "opus"); // sonnet → opus (next in the claude_cli list)
     }
 
     #[test]
@@ -687,6 +775,34 @@ mod tests {
             format_tool_call("github.create_pr", &serde_json::json!({"x": 1}))
                 .starts_with("github.create_pr")
         );
+    }
+
+    #[test]
+    fn toggle_auto_approve_emits_command_and_clears_pending() {
+        let mut app = App::new(vec![]);
+        app.active_session = Some("s1".into());
+        // With a card pending, turning auto-approve ON also approves the current call.
+        app.pending = Some(ApprovalCard {
+            call_id: "c1".into(),
+            summary: "x".into(),
+            reversibility: "Reversible".into(),
+        });
+        let cmds = app.toggle_auto_approve();
+        assert!(app.auto_approve);
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, ClientMessage::SetAutoApprove { enabled: true, .. })));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, ClientMessage::Approve { call_id, .. } if call_id == "c1")));
+        assert!(app.pending.is_none());
+        // Toggling off just sends the disable command.
+        let cmds = app.toggle_auto_approve();
+        assert!(!app.auto_approve);
+        assert!(matches!(
+            cmds.as_slice(),
+            [ClientMessage::SetAutoApprove { enabled: false, .. }]
+        ));
     }
 
     #[test]

@@ -96,6 +96,9 @@ struct Inner {
     graduated: Mutex<HashSet<String>>,
     /// Per-session cancellation flags for `cancel_turn`.
     cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Sessions with auto-approve ("loop") mode on — `approve`-class calls run without
+    /// prompting (`forbid` still blocked).
+    auto_approve: Mutex<HashSet<String>>,
 }
 
 /// Base system prompt (design doc §6 — assembled from base + profile + preset later).
@@ -208,6 +211,7 @@ impl Runtime {
                 pending_plans: Mutex::new(HashMap::new()),
                 graduated: Mutex::new(HashSet::new()),
                 cancel: Mutex::new(HashMap::new()),
+                auto_approve: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -551,6 +555,8 @@ impl Runtime {
             let mut req = CompletionRequest::chat(pconfig.model.clone(), messages.clone())
                 .with_tools(catalog.clone());
             req.system = Some(BASE_SYSTEM_PROMPT.to_string());
+            // Auto-approve ("loop") also grants delegated CLIs autonomy to run their tools.
+            req.autonomous = self.inner.auto_approve.lock().unwrap().contains(session);
 
             let mut stream = provider.complete(req).await?;
             let mut assistant_text = String::new();
@@ -705,7 +711,21 @@ impl Runtime {
                 Decision::Approved
             }
             ApprovalClass::Notify => Decision::Approved,
-            ApprovalClass::Approve => self.await_approval(session, call, &scope, &args).await?,
+            ApprovalClass::Approve => {
+                // Auto-approve ("loop") mode runs approve-class calls without prompting.
+                if self.inner.auto_approve.lock().unwrap().contains(session) {
+                    self.emit(
+                        session,
+                        Event::ToolApproved {
+                            call_id: call.id.clone(),
+                            by: "auto".into(),
+                        },
+                    )?;
+                    Decision::Approved
+                } else {
+                    self.await_approval(session, call, &scope, &args).await?
+                }
+            }
         };
 
         if let Decision::Denied { note } = decision {
@@ -912,6 +932,22 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    /// Toggle auto-approve ("loop") mode for a session. While on, the gate approves
+    /// `approve`-class calls without prompting; `forbid` is still blocked.
+    pub fn set_auto_approve(&self, session: &str, enabled: bool) {
+        let mut set = self.inner.auto_approve.lock().unwrap();
+        if enabled {
+            set.insert(session.to_string());
+        } else {
+            set.remove(session);
+        }
+    }
+
+    /// Whether auto-approve is on for a session.
+    pub fn auto_approve_enabled(&self, session: &str) -> bool {
+        self.inner.auto_approve.lock().unwrap().contains(session)
     }
 
     /// Deterministic plan demo: propose a one-step `fs.read` plan and, if the user

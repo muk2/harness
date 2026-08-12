@@ -100,6 +100,8 @@ async fn run_script(endpoint: Endpoint, message: &str) -> Result<()> {
 /// async REST calls, so the interactive loop (not the sync key handler) runs them.
 enum Action {
     Send(ClientMessage),
+    /// Several commands to send in order (e.g. toggle auto-approve + clear a pending card).
+    SendMany(Vec<ClientMessage>),
     NewSession,
     /// Open the providers/settings screen (fetches the list first).
     OpenProviders,
@@ -113,6 +115,12 @@ enum Action {
         base_url: Option<String>,
         command: Option<String>,
         api_key: Option<String>,
+    },
+    /// Change a provider's model in place (no new session); refresh the list.
+    UpdateModel {
+        id: String,
+        kind: String,
+        model: String,
     },
 }
 
@@ -166,6 +174,7 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                         dirty = true;
                         match handle_key(&mut app, key.code, key.modifiers) {
                             Some(Action::Send(cmd)) => { let _ = conn.outgoing.send(cmd); }
+                            Some(Action::SendMany(cmds)) => { for c in cmds { let _ = conn.outgoing.send(c); } }
                             Some(Action::NewSession) => {
                                 app.status = "creating session…".into();
                                 match rest.create_session("New session").await {
@@ -214,6 +223,15 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                                     Err(e) => app.status = format!("add {id} failed: {e}"),
                                 }
                             }
+                            Some(Action::UpdateModel { id, kind, model }) => {
+                                match rest.add_provider(&id, &kind, &model, None, None, None).await {
+                                    Ok(()) => {
+                                        app.set_providers(rest.list_providers().await.unwrap_or_default());
+                                        app.status = format!("{id} → {model}");
+                                    }
+                                    Err(e) => app.status = format!("set model failed: {e}"),
+                                }
+                            }
                             None => {}
                         }
                     }
@@ -249,7 +267,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
         app.show_help = false;
         return None;
     }
-    if code == KeyCode::Char('?') && app.input.is_empty() {
+    if code == KeyCode::F(1) || (code == KeyCode::Char('?') && app.input.is_empty()) {
         app.show_help = true;
         return None;
     }
@@ -262,6 +280,16 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
     // Open the providers/settings screen (Ctrl-P).
     if code == KeyCode::Char('p') && mods.contains(KeyModifiers::CONTROL) {
         return Some(Action::OpenProviders);
+    }
+
+    // Toggle auto-approve / loop mode (Ctrl-A).
+    if code == KeyCode::Char('a') && mods.contains(KeyModifiers::CONTROL) {
+        let cmds = app.toggle_auto_approve();
+        return if cmds.is_empty() {
+            None
+        } else {
+            Some(Action::SendMany(cmds))
+        };
     }
 
     // Pending approval intercepts y/n/a (a = approve + always allow this tool/scope).
@@ -348,6 +376,10 @@ fn handle_provider_key(app: &mut App, code: KeyCode) -> Option<Action> {
                 app.add_sel = 0;
                 None
             }
+            // Cycle the selected provider's model (m).
+            KeyCode::Char('m') => app
+                .cycle_selected_model()
+                .map(|(id, kind, model)| Action::UpdateModel { id, kind, model }),
             KeyCode::Enter => app.selected_provider_id().map(Action::UseProvider),
             _ => None,
         },
