@@ -127,15 +127,24 @@ jobs:
       - name: Build macOS daemon
         run: cargo build --bin harnessd --release
 
+      # The .xcodeproj is generated from ios/HarnessApp/project.yml (not committed).
+      - name: Generate Xcode project (XcodeGen)
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd ios/HarnessApp && xcodegen generate
+
       - name: Build + test iOS app
         run: |
-          if [ -d ios/HarnessApp.xcodeproj ]; then
-            xcodebuild -scheme HarnessApp \
-              -destination 'generic/platform=iOS Simulator' \
-              build test
-          else
-            echo "::notice::No HarnessApp.xcodeproj yet — see ios/README.md. Skipping xcodebuild."
-          fi
+          # Pick any booted-capable simulator on the deployment runtime (iOS 26.5).
+          DEST=$(xcrun simctl list devices available 2>/dev/null \
+            | awk '/-- iOS 26/{f=1;next} /^-- /{f=0} f && /iPhone/{gsub(/ \(.*/,""); gsub(/^ */,""); print; exit}')
+          DEST=${DEST:-iPhone 17}
+          echo "Testing on simulator: $DEST"
+          xcodebuild test \
+            -project ios/HarnessApp/HarnessApp.xcodeproj \
+            -scheme HarnessApp \
+            -destination "platform=iOS Simulator,name=$DEST" \
+            CODE_SIGNING_ALLOWED=NO
 
       - name: Save cargo cache (Minio)
         if: always()

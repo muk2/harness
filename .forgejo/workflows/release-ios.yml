@@ -1,0 +1,99 @@
+name: iOS TestFlight
+
+# Archives HarnessApp and uploads it to TestFlight.
+#
+# This workflow is INERT until you add the Apple secrets below — with any missing it
+# logs a notice and exits 0, so it never blocks. See ios/README.md § TestFlight.
+#
+# Required repo secrets (Forgejo → Settings → Actions → Secrets):
+#   APPLE_TEAM_ID                 10-char Team ID (Apple Developer → Membership)
+#   APP_STORE_CONNECT_KEY_ID      App Store Connect API key ID (Users & Access → Integrations → App Store Connect API)
+#   APP_STORE_CONNECT_ISSUER_ID   the Issuer ID shown on that same page
+#   APP_STORE_CONNECT_KEY_P8_B64  base64 of the downloaded AuthKey_XXXX.p8  (`base64 -i AuthKey_XXXX.p8 | pbcopy`)
+# The bundle id (com.bruv.HarnessApp) must already exist as an app record in App Store Connect.
+
+on:
+  workflow_dispatch: {}
+  push:
+    tags: ["ios-v*"]
+
+jobs:
+  testflight:
+    runs-on: macos-m4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight — require Apple secrets
+        id: pre
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY_P8_B64: ${{ secrets.APP_STORE_CONNECT_KEY_P8_B64 }}
+        run: |
+          if [ -z "$APPLE_TEAM_ID" ] || [ -z "$KEY_ID" ] || [ -z "$ISSUER_ID" ] || [ -z "$KEY_P8_B64" ]; then
+            echo "::notice::Apple secrets not set — skipping TestFlight upload. See release-ios.yml header."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install App Store Connect API key
+        if: steps.pre.outputs.ready == 'true'
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          KEY_P8_B64: ${{ secrets.APP_STORE_CONNECT_KEY_P8_B64 }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          echo "$KEY_P8_B64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+
+      - name: Generate Xcode project
+        if: steps.pre.outputs.ready == 'true'
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd ios/HarnessApp && xcodegen generate
+
+      - name: Archive (automatic signing via API key)
+        if: steps.pre.outputs.ready == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          xcodebuild archive \
+            -project ios/HarnessApp/HarnessApp.xcodeproj \
+            -scheme HarnessApp \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/HarnessApp.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic
+
+      - name: Export + upload to TestFlight
+        if: steps.pre.outputs.ready == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>destination</key><string>upload</string>
+            <key>signingStyle</key><string>automatic</string>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/HarnessApp.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID"
