@@ -20,7 +20,7 @@ use crate::error::{CoreError, Result};
 use crate::policy::ToolPolicy;
 use crate::provider::{self, CompletionRequest, Message, ProviderEvent, ToolCall};
 use crate::store::Store;
-use crate::tool::{builtin, summarize, ToolHub};
+use crate::tool::{builtin, summarize, ToolHub, ToolSource};
 use futures::StreamExt;
 use harness_proto::{AgentStatus, ApprovalClass, Event, EventEnvelope, ToolStatus};
 use std::collections::{HashMap, HashSet};
@@ -104,22 +104,75 @@ self-hosted harness. Be concise and direct. You may call tools; side-effectful t
 are gated by human approval — explain what you intend before acting.";
 
 impl Runtime {
-    /// In-memory runtime (no on-disk secrets/overlay). Used by tests.
+    /// In-memory runtime (no on-disk secrets/overlay, no MCP). Used by tests.
     pub fn new(store: Store, config: Config) -> Self {
-        Self::build(store, config, crate::secret::SecretStore::in_memory(), None)
+        let tools = Self::builtin_hub(&config);
+        Self::build(
+            store,
+            config,
+            crate::secret::SecretStore::in_memory(),
+            None,
+            tools,
+        )
     }
 
-    /// Persisted runtime: secrets in `<state_dir>/auth.json` and the provider overlay in
-    /// `<state_dir>/providers.json`, so provider setup from a client survives restarts.
+    /// Persisted runtime (no MCP services). Secrets in `<state_dir>/auth.json` and the
+    /// provider overlay in `<state_dir>/providers.json`.
     pub fn with_state_dir(store: Store, config: Config, state_dir: &std::path::Path) -> Self {
         let _ = std::fs::create_dir_all(state_dir);
         let secrets = crate::secret::SecretStore::open(state_dir.join("auth.json"));
+        let tools = Self::builtin_hub(&config);
         Self::build(
             store,
             config,
             secrets,
             Some(state_dir.join("providers.json")),
+            tools,
         )
+    }
+
+    /// Like [`Self::with_state_dir`] but also connects the configured MCP services (§4)
+    /// as tool sources. Async because connecting speaks the MCP handshake over stdio.
+    /// A server that fails to connect is logged and skipped — it never blocks startup.
+    pub async fn with_state_dir_and_services(
+        store: Store,
+        config: Config,
+        state_dir: &std::path::Path,
+    ) -> Self {
+        let _ = std::fs::create_dir_all(state_dir);
+        let secrets = crate::secret::SecretStore::open(state_dir.join("auth.json"));
+        let mut tools = Self::builtin_hub(&config);
+        for svc in config.services.iter().filter(|s| s.enabled) {
+            if svc.transport != "stdio" {
+                tracing::warn!(service = %svc.id, transport = %svc.transport, "unsupported MCP transport; skipping");
+                continue;
+            }
+            match crate::tool::mcp::McpSource::connect(&svc.id, &svc.command, &svc.args).await {
+                Ok(src) => {
+                    tracing::info!(service = %svc.id, tools = src.tools().len(), "connected MCP server");
+                    tools = tools.with_source(Box::new(src));
+                }
+                Err(e) => {
+                    tracing::warn!(service = %svc.id, error = %e, "MCP connect failed; skipping")
+                }
+            }
+        }
+        Self::build(
+            store,
+            config,
+            secrets,
+            Some(state_dir.join("providers.json")),
+            tools,
+        )
+    }
+
+    /// The built-in tool hub (fs + shell) sandboxed to the config's workspace.
+    fn builtin_hub(config: &Config) -> ToolHub {
+        let workspace = config.workspace.clone();
+        let _ = std::fs::create_dir_all(&workspace);
+        ToolHub::new()
+            .with_source(Box::new(builtin::BuiltinTools::new(workspace.clone())))
+            .with_source(Box::new(builtin::ShellTool::new(workspace)))
     }
 
     fn build(
@@ -127,14 +180,9 @@ impl Runtime {
         config: Config,
         secrets: crate::secret::SecretStore,
         overlay_path: Option<std::path::PathBuf>,
+        tools: ToolHub,
     ) -> Self {
         let (bus, _) = tokio::sync::broadcast::channel(1024);
-        // Sandbox the built-in tools to the configured workspace.
-        let workspace = config.workspace.clone();
-        let _ = std::fs::create_dir_all(&workspace);
-        let tools = ToolHub::new()
-            .with_source(Box::new(builtin::BuiltinTools::new(workspace.clone())))
-            .with_source(Box::new(builtin::ShellTool::new(workspace)));
 
         // Load preset manifests (best-effort: a bad/missing dir just means none).
         let presets = crate::preset::Preset::load_dir(&config.presets_dir).unwrap_or_default();
@@ -480,7 +528,16 @@ impl Runtime {
         let provider = self.build_provider(&pconfig)?;
         let policy = self.session_policy(session);
         let rehearsal = !self.inner.graduated.lock().unwrap().contains(session);
-        let catalog = self.inner.tools.catalog();
+        // Only offer tools the policy would allow — never dangle a forbidden tool in
+        // front of the model (saves tokens, avoids guaranteed denials). Providers that
+        // don't do tools (delegated CLIs) ignore this list.
+        let catalog: Vec<_> = self
+            .inner
+            .tools
+            .catalog()
+            .into_iter()
+            .filter(|t| policy.classify(&t.name) != ApprovalClass::Forbid)
+            .collect();
 
         // Intra-turn message history: seeded from the persisted log, then extended with
         // the tool exchange as the loop runs.

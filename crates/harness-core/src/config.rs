@@ -31,6 +31,32 @@ pub struct Config {
     /// binary / config; user copies live in the config dir.
     #[serde(default = "default_presets_dir")]
     pub presets_dir: PathBuf,
+    /// MCP servers to connect as tool sources (design doc §4). Each becomes a tool
+    /// namespace (`<id>.<tool>`) gated by the same allowlist-first policy.
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
+}
+
+/// An MCP server the daemon connects as a tool source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    /// Namespace for this server's tools (e.g. `github` → `github.list_repos`).
+    pub id: String,
+    /// Transport. Only `stdio` is implemented; `http` is a documented follow-up.
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    /// The server command to spawn (stdio transport).
+    pub command: String,
+    /// Arguments for the server command.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Kill-switch, like providers.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_transport() -> String {
+    "stdio".to_string()
 }
 
 fn default_presets_dir() -> PathBuf {
@@ -97,6 +123,11 @@ pub struct ProviderConfig {
     /// the harness never handles the subscription token (design doc §3.2 family B).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Extra args passed to the CLI backend. Delegated mode runs the CLI's *own* tools
+    /// under your account; to let it run tools non-interactively add e.g.
+    /// `["--permission-mode", "acceptEdits"]` or `["--dangerously-skip-permissions"]`.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
     /// Kill-switch: a disabled provider is treated as absent (design doc §3 policy note).
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -158,6 +189,7 @@ impl Config {
                 api_key_env: None,
                 base_url: None,
                 command: None,
+                extra_args: Vec::new(),
                 enabled: true,
             }],
             roles: RoleMap {
@@ -167,6 +199,7 @@ impl Config {
             user_name: default_user_name(),
             workspace: std::env::temp_dir().join("harness-workspace"),
             presets_dir: default_presets_dir(),
+            services: Vec::new(),
         }
     }
 

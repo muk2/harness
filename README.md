@@ -166,6 +166,27 @@ cargo run --bin harnessd -- serve
 Secrets are read from the named env var and never written to the config or the event
 log. (Keyring / age-file storage is a later milestone; see [docs/DESIGN.md](docs/DESIGN.md) §8.)
 
+### Connecting services (MCP)
+
+External services become gated tools via [MCP](https://modelcontextprotocol.io). Add a
+stdio server under `[[services]]`; its tools appear namespaced (`<id>.<tool>`) and are
+subject to the same allowlist-first policy + approval gate as the built-ins:
+
+```toml
+[[services]]
+id = "github"                       # tools show up as github.*
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+# enabled = true
+```
+
+On `harnessd serve` the daemon connects each server, lists its tools, and (using the
+server's `readOnlyHint`/`destructiveHint` annotations) seeds a conservative approval
+class — reads auto, writes/destructive gated. A server that fails to connect is logged
+and skipped, never blocking startup. Preset requirements (e.g. repo-assistant's
+`github`) light up automatically once the matching server is connected.
+
 ### Which providers / subscriptions work?
 
 **Today (API keys — pay-per-token):**
@@ -211,6 +232,18 @@ harnessd doctor                       # confirms the CLI is on PATH
 harnessd serve
 ```
 
+> **Delegated-mode caveat (important):** in `claude_cli` / `codex_cli` mode the CLI runs
+> **its own** tools under its own permission system — the harness's approval cards do
+> **not** gate them, and because the harness invokes the CLI non-interactively the CLI
+> can't surface its own permission prompt, so a command may just not run. To let it
+> execute autonomously add e.g.
+> `extra_args = ["--permission-mode", "acceptEdits"]` (or, at your own risk,
+> `["--dangerously-skip-permissions"]`) to the provider. **To see the harness's own
+> approval cards + the tool/command debugging view, use a native provider** (Anthropic
+> API key, an OpenAI-compatible endpoint, or the `mock` provider's `/tool` hook) — those
+> route tool calls through the harness gate. Bridging the CLI's permission prompts into
+> the gate is [issue #4](http://100.113.110.34:3001/Muk/harness/issues/4).
+>
 > Policy notes: vendor terms prohibit third-party apps from using consumer OAuth tokens
 > directly or offering their login — which is exactly why this route only ever spawns the
 > *official* CLI you already run. Each CLI backend has a config kill-switch

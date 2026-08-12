@@ -187,6 +187,7 @@ pub async fn add_provider(
         api_key_env: None,
         base_url: body.base_url,
         command: body.command,
+        extra_args: Vec::new(),
         enabled: true,
     };
     st.runtime.add_or_update_provider(cfg, body.api_key)?;

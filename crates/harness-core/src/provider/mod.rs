@@ -20,6 +20,20 @@ use serde::{Deserialize, Serialize};
 /// Stable identifier for a configured provider (mirrors [`ProviderConfig::id`]).
 pub type ProviderId = String;
 
+/// Our tools are namespaced with a dot (`fs.read`, `shell.exec`, `github.list_repos`),
+/// but Anthropic and OpenAI function-calling only allow `^[a-zA-Z0-9_-]{1,64}$` — a dot
+/// makes the request 400. Backends convert to/from a wire-safe name at the boundary:
+/// `fs.read` <-> `fs__read`. Only the first dot is the namespace separator.
+pub(crate) fn wire_tool_name(dotted: &str) -> String {
+    dotted.replacen('.', "__", 1)
+}
+
+/// Inverse of [`wire_tool_name`] — map a provider's tool-call name back to our dotted
+/// form so the [`crate::tool::ToolHub`] can route it.
+pub(crate) fn unwire_tool_name(wire: &str) -> String {
+    wire.replacen("__", ".", 1)
+}
+
 /// What a backend can do. Lets the runtime and clients adapt (e.g. hide tool UI for
 /// a provider without tool support).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +234,7 @@ pub fn build(cfg: &ProviderConfig, api_key: Option<String>) -> Result<Box<dyn Pr
                 cli::CliProvider::default_command(cli::CliKind::ClaudeCode).into()
             }),
             cli::CliKind::ClaudeCode,
+            cfg.extra_args.clone(),
         ))),
         ProviderKind::CodexCli => Ok(Box::new(cli::CliProvider::new(
             cfg.id.clone(),
@@ -228,6 +243,7 @@ pub fn build(cfg: &ProviderConfig, api_key: Option<String>) -> Result<Box<dyn Pr
                 .clone()
                 .unwrap_or_else(|| cli::CliProvider::default_command(cli::CliKind::Codex).into()),
             cli::CliKind::Codex,
+            cfg.extra_args.clone(),
         ))),
     }
 }
@@ -250,5 +266,26 @@ fn resolve_key_optional(cfg: &ProviderConfig) -> Result<Option<String>> {
     match cfg.api_key_env.as_deref() {
         None => Ok(None),
         Some(_) => resolve_key(cfg).map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unwire_tool_name, wire_tool_name};
+
+    #[test]
+    fn tool_names_round_trip_to_api_safe_form() {
+        for name in ["fs.read", "shell.exec", "github.list_repos", "fs.write"] {
+            let wire = wire_tool_name(name);
+            assert!(!wire.contains('.'), "{wire} must be dot-free for the API");
+            assert!(wire
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+            assert_eq!(
+                unwire_tool_name(&wire),
+                name,
+                "round-trip must restore the dotted name"
+            );
+        }
     }
 }
