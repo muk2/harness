@@ -60,6 +60,10 @@ jobs:
           KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
+          # Unique, monotonically-increasing build number per run so TestFlight
+          # never rejects a duplicate CFBundleVersion.
+          BUILD_NUM="$(date +%s)"
+          echo "Build number: $BUILD_NUM"
           xcodebuild archive \
             -project ios/HarnessApp/HarnessApp.xcodeproj \
             -scheme HarnessApp \
@@ -70,9 +74,13 @@ jobs:
             -authenticationKeyID "$KEY_ID" \
             -authenticationKeyIssuerID "$ISSUER_ID" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            CODE_SIGN_STYLE=Automatic
+            CODE_SIGN_STYLE=Automatic \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM"
 
-      - name: Export + upload to TestFlight
+      # Split export + upload (the one-shot `destination: upload` intermittently
+      # fails with a vague "Copy failed" in the packaging step). The disabled
+      # symbol/version options are what make exportArchive reliable here.
+      - name: Export .ipa
         if: steps.pre.outputs.ready == 'true'
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -85,8 +93,11 @@ jobs:
           <plist version="1.0"><dict>
             <key>method</key><string>app-store-connect</string>
             <key>teamID</key><string>${APPLE_TEAM_ID}</string>
-            <key>destination</key><string>upload</string>
+            <key>destination</key><string>export</string>
             <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><false/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>stripSwiftSymbols</key><false/>
           </dict></plist>
           PLIST
           xcodebuild -exportArchive \
@@ -97,3 +108,15 @@ jobs:
             -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8" \
             -authenticationKeyID "$KEY_ID" \
             -authenticationKeyIssuerID "$ISSUER_ID"
+
+      - name: Upload to TestFlight
+        if: steps.pre.outputs.ready == 'true'
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          xcrun altool --upload-app \
+            -f "$RUNNER_TEMP/export/HarnessApp.ipa" \
+            -t ios \
+            --apiKey "$KEY_ID" \
+            --apiIssuer "$ISSUER_ID"
