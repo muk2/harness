@@ -430,3 +430,38 @@ impl Event {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pairing (§8)
+// ---------------------------------------------------------------------------
+
+/// Payload encoded in the pairing QR code that `harnessd pair` renders. The client
+/// scans it, then `POST`s `code` to `endpoint`'s `/v1/pair/complete` to exchange it
+/// for a long-lived device token. This is a bootstrap artifact (a QR blob), not a
+/// WebSocket frame, so it is covered by unit tests rather than the wire fixtures —
+/// but it is still a client contract and lives here with a Swift mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPayload {
+    /// Base URL of the daemon as reachable by the client (e.g. a Tailscale address),
+    /// with no trailing slash — e.g. `"http://100.113.110.34:8787"`.
+    pub endpoint: String,
+    /// One-time pairing code (5-minute TTL) to hand to `/v1/pair/complete`.
+    pub code: String,
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+
+    #[test]
+    fn pairing_payload_round_trips() {
+        let p = PairingPayload {
+            endpoint: "http://100.113.110.34:8787".into(),
+            code: "12345678".into(),
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(json, r#"{"endpoint":"http://100.113.110.34:8787","code":"12345678"}"#);
+        let back: PairingPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(p, back);
+    }
+}

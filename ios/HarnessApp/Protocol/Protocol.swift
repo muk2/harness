@@ -726,3 +726,18 @@ public enum JSONValue: Codable, Equatable, Sendable {
         }
     }
 }
+
+// MARK: - Pairing (§8)
+
+/// Mirror of `harness_proto::PairingPayload` — the JSON encoded in the QR that
+/// `harnessd pair` renders. The app scans it, then POSTs `code` to `endpoint`'s
+/// `/v1/pair/complete` to obtain a device token.
+public struct PairingPayload: Codable, Equatable, Sendable {
+    public let endpoint: String
+    public let code: String
+
+    public init(endpoint: String, code: String) {
+        self.endpoint = endpoint
+        self.code = code
+    }
+}
