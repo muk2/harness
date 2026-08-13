@@ -34,8 +34,13 @@ enum Command {
     Init,
     /// Environment/permissions/network checklist as a command.
     Doctor,
-    /// Mint a one-time pairing code for a new client (§8).
-    Pair,
+    /// Mint a one-time pairing code + QR for a new client (§8).
+    Pair {
+        /// Endpoint URL to embed in the QR (what the phone connects to). Defaults to
+        /// the configured bind, resolving `0.0.0.0`/loopback to the Tailscale IP.
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
     /// List or revoke paired devices (§8).
     #[command(subcommand)]
     Devices(DevicesCmd),
@@ -76,7 +81,7 @@ impl Cli {
             Command::Serve => serve(config_path).await,
             Command::Init => init(config_path),
             Command::Doctor => doctor(config_path),
-            Command::Pair => pair(config_path),
+            Command::Pair { endpoint } => pair(config_path, endpoint),
             Command::Devices(cmd) => devices(config_path, cmd),
             Command::Trust(cmd) => trust(config_path, cmd),
             Command::Update => update(),
@@ -225,9 +230,10 @@ fn update() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `harnessd pair` — mint a one-time pairing code (5-min TTL) into the shared DB. A
-/// client completes the handshake against the running daemon's `/v1/pair/complete`.
-fn pair(config_path: PathBuf) -> anyhow::Result<()> {
+/// `harnessd pair` — mint a one-time pairing code (5-min TTL) into the shared DB and
+/// render a QR the iOS app scans. The QR encodes a [`harness_proto::PairingPayload`]
+/// (`endpoint` + `code`); the client `POST`s the code to `/v1/pair/complete`.
+fn pair(config_path: PathBuf, endpoint: Option<String>) -> anyhow::Result<()> {
     use time::format_description::well_known::Rfc3339;
     let (config, runtime) = build_runtime(&config_path)?;
     let code = crate::auth::generate_code();
@@ -238,11 +244,32 @@ fn pair(config_path: PathBuf) -> anyhow::Result<()> {
         .store()
         .add_pairing_code(&crate::auth::hash(&code), &expires)?;
 
+    let endpoint = endpoint.unwrap_or_else(|| resolve_endpoint(&config.server.bind));
+    let payload = harness_proto::PairingPayload {
+        endpoint: endpoint.clone(),
+        code: code.clone(),
+    };
+    let json = serde_json::to_string(&payload)?;
+
+    // Render the QR to the terminal. Dense1x2 packs two vertical modules per glyph so
+    // the code stays roughly square and scannable from a phone camera.
+    match qrcode::QrCode::new(json.as_bytes()) {
+        Ok(qr) => {
+            let art = qr
+                .render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build();
+            println!("\nScan this with the HarnessApp pairing screen:\n\n{art}\n");
+        }
+        Err(e) => println!("(could not render QR: {e})"),
+    }
+
+    println!("Endpoint: {endpoint}");
     println!("Pairing code: {code}   (valid 5 minutes)");
-    println!("On the new device, complete pairing against the running daemon:");
+    println!("\nManual fallback (no camera):");
     println!(
-        "  curl -X POST http://{}/v1/pair/complete -H 'content-type: application/json' \\",
-        config.server.bind
+        "  curl -X POST {}/v1/pair/complete -H 'content-type: application/json' \\",
+        endpoint
     );
     println!("       -d '{{\"code\":\"{code}\",\"device_name\":\"my-phone\"}}'");
     println!("The response contains a device_token to store on the client.");
@@ -251,6 +278,42 @@ fn pair(config_path: PathBuf) -> anyhow::Result<()> {
         println!("Set `require_pairing = true` under [server] to enforce device tokens.");
     }
     Ok(())
+}
+
+/// Turn a bind address into a client-reachable `http://host:port` URL. When the bind
+/// is loopback or `0.0.0.0` (not reachable from a phone), try to substitute the host's
+/// Tailscale IP so the QR points somewhere the device can actually reach.
+fn resolve_endpoint(bind: &str) -> String {
+    let (host, port) = bind.rsplit_once(':').unwrap_or((bind, "8787"));
+    let unreachable = matches!(host, "0.0.0.0" | "127.0.0.1" | "localhost" | "::" | "[::]");
+    if unreachable {
+        if let Some(ip) = tailscale_ip() {
+            return format!("http://{ip}:{port}");
+        }
+        eprintln!(
+            "warning: bind is {bind} (not reachable from another device) and no Tailscale IP \
+             was found. Pass --endpoint http://<reachable-ip>:{port}, or set `bind` to the \
+             Tailscale interface."
+        );
+    }
+    format!("http://{bind}")
+}
+
+/// Best-effort `tailscale ip -4` → first IPv4 address, if the CLI is present.
+fn tailscale_ip() -> Option<String> {
+    let out = std::process::Command::new("tailscale")
+        .args(["ip", "-4"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout)
+        .ok()?
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// `harnessd devices list | revoke <name>`.

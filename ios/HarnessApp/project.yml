@@ -33,6 +33,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bruv.HarnessApp
+        # Supplementary plist (ATS for plain-HTTP daemon); GENERATE_INFOPLIST_FILE
+        # merges the INFOPLIST_KEY_* settings below into it.
+        INFOPLIST_FILE: Info.plist
+        INFOPLIST_KEY_NSCameraUsageDescription: "Scan the pairing QR code shown by `harnessd pair`."
         # App Store requires both. MARKETING_VERSION -> CFBundleShortVersionString,
         # CURRENT_PROJECT_VERSION -> CFBundleVersion. CI overrides the build number
         # per run so each TestFlight upload is unique.

@@ -10,10 +10,10 @@ import SwiftUI
 
 @main
 struct HarnessApp: App {
-    /// The daemon endpoint. In a shipping build this comes from pairing / stored
-    /// settings; the default is a placeholder Tailscale-style address for local dev.
+    /// The daemon endpoint. A previously-paired endpoint (persisted) wins; this default
+    /// is only the first-run placeholder (Tailscale-style address, daemon's 8787 port).
     @StateObject private var client = DaemonClient(
-        baseURL: URL(string: "http://100.113.110.34:8080")!
+        baseURL: URL(string: "http://100.113.110.34:8787")!
     )
 
     var body: some Scene {

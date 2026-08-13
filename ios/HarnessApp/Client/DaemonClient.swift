@@ -135,8 +135,10 @@ public final class DaemonClient: ObservableObject {
     // MARK: Configuration
 
     /// The daemon's HTTP base URL (e.g. a Tailscale address). WebSocket URLs are
-    /// derived from this by swapping the scheme to `ws`/`wss`.
-    public let baseURL: URL
+    /// derived from this by swapping the scheme to `ws`/`wss`. Reconfigured by
+    /// ``pair(endpoint:code:deviceName:)`` / ``configure(endpoint:deviceToken:)`` and
+    /// persisted, so a paired endpoint survives relaunch.
+    @Published public private(set) var baseURL: URL
     /// Client identifier sent in the handshake (`"<client>/<semver>"`).
     public let clientIdentifier: String
 
@@ -155,12 +157,23 @@ public final class DaemonClient: ObservableObject {
     }()
     private let decoder = JSONDecoder()
 
+    /// UserDefaults keys for the persisted pairing (endpoint + device token).
+    private static let endpointKey = "harness.endpoint"
+    private static let tokenKey = "harness.deviceToken"
+
     public init(baseURL: URL,
                 clientIdentifier: String = "ios/0.3.0",
                 session: URLSession = .shared) {
-        self.baseURL = baseURL
+        // A previously-paired endpoint/token wins over the passed default.
+        self.baseURL = UserDefaults.standard.url(forKey: Self.endpointKey) ?? baseURL
         self.clientIdentifier = clientIdentifier
         self.session = session
+        self.deviceToken = UserDefaults.standard.string(forKey: Self.tokenKey)
+    }
+
+    /// Whether a paired endpoint has been stored (used to show onboarding vs. content).
+    public static var hasStoredPairing: Bool {
+        UserDefaults.standard.url(forKey: endpointKey) != nil
     }
 
     // MARK: - WebSocket lifecycle
@@ -367,6 +380,37 @@ public final class DaemonClient: ObservableObject {
         let (data, response) = try await session.data(for: request)
         try Self.validate(response)
         return try decoder.decode(SessionSummary.self, from: data)
+    }
+
+    // MARK: - Pairing
+
+    /// Complete pairing from a scanned QR ``PairingPayload``: POST the one-time code to
+    /// `endpoint`'s `/v1/pair/complete`, persist the returned device token + endpoint,
+    /// then connect. Throws if the code is invalid/expired or the daemon is unreachable.
+    @discardableResult
+    public func pair(endpoint: URL, code: String, deviceName: String = "iphone") async throws -> String {
+        var request = URLRequest(url: endpoint.appendingPathComponent("v1/pair/complete"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: ["code": code, "device_name": deviceName])
+        let (data, response) = try await session.data(for: request)
+        try Self.validate(response)
+        let token = (try? decoder.decode([String: String].self, from: data))?["device_token"]
+        configure(endpoint: endpoint, deviceToken: token)
+        return token ?? ""
+    }
+
+    /// Point the client at `endpoint` (persisting it) and connect, optionally with a
+    /// device token. Used by the QR flow and by manual entry.
+    public func configure(endpoint: URL, deviceToken: String?) {
+        baseURL = endpoint
+        UserDefaults.standard.set(endpoint, forKey: Self.endpointKey)
+        let token = deviceToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let token, !token.isEmpty {
+            UserDefaults.standard.set(token, forKey: Self.tokenKey)
+        }
+        connect(deviceToken: (token?.isEmpty == false) ? token : nil)
     }
 
     // MARK: - Helpers
