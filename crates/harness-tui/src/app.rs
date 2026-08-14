@@ -444,9 +444,27 @@ impl App {
                 self.transcript
                     .push(Line::System(format!("✗ denied (by {by}){note}")));
             }
-            Event::ToolStarted { .. } => {
+            Event::ToolStarted {
+                tool,
+                summary,
+                cwd,
+                path,
+                ..
+            } => {
+                // Delegated-CLI activity carries what/where; the native path leaves these
+                // empty (its command was already shown by tool.requested).
+                let label = match (tool.as_deref(), summary.as_deref()) {
+                    (Some("Bash"), Some(cmd)) => format!("$ {cmd}"),
+                    (Some(t), Some(s)) => format!("{t} {s}"),
+                    (Some(t), None) => t.to_string(),
+                    _ => "running…".to_string(),
+                };
+                let loc = path
+                    .or(cwd)
+                    .map(|l| format!("  · {l}"))
+                    .unwrap_or_default();
                 self.transcript.push(Line::Tool {
-                    summary: "running…".into(),
+                    summary: format!("{label}{loc}"),
                     status: "running".into(),
                 });
             }
@@ -752,6 +770,10 @@ mod tests {
             "s1",
             Event::ToolStarted {
                 call_id: "c".into(),
+                tool: None,
+                summary: None,
+                cwd: None,
+                path: None,
             },
         ));
         app.on_server_message(env(

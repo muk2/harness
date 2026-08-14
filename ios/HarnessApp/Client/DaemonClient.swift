@@ -314,8 +314,19 @@ public final class DaemonClient: ObservableObject {
             resolveApproval(callId: callId)
         case .toolDenied(let callId, _, _):
             resolveApproval(callId: callId)
-        case .toolStarted:
-            break
+        case .toolStarted(_, let tool, let summary, let cwd, let path):
+            // Delegated-CLI activity carries what/where; render a command line.
+            if tool != nil || summary != nil {
+                let label: String
+                switch (tool, summary) {
+                case ("Bash", let s?): label = "$ \(s)"
+                case (let t?, let s?): label = "\(t) \(s)"
+                case (let t?, nil):    label = t
+                default:               label = "running…"
+                }
+                let loc = (path ?? cwd).map { "  · \($0)" } ?? ""
+                transcript.append(TranscriptLine(id: seq, kind: .tool, text: label + loc))
+            }
         case .toolOutput(_, let chunk):
             appendStreaming(seq: seq, kind: .tool, text: chunk)
         case .toolFinished(_, let status, let link):

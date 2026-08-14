@@ -228,11 +228,50 @@ impl Provider for CliProvider {
     }
 }
 
+/// Human-readable summary + optional target path for a Claude Code tool call, derived
+/// from its name + input. Lets the client render "$ <cmd>" or "edit <file>".
+fn claude_tool_summary(name: &str, input: &Value) -> (String, Option<String>) {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_string);
+    match name {
+        "Bash" => (s("command").unwrap_or_default(), None),
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let p = s("file_path");
+            (p.clone().unwrap_or_else(|| name.to_string()), p)
+        }
+        "Glob" | "Grep" => (s("pattern").unwrap_or_else(|| name.to_string()), s("path")),
+        _ => (name.to_string(), None),
+    }
+}
+
+/// Flatten a `tool_result` content (string, or an array of text blocks) into text.
+fn claude_result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Cap tool output so a single event doesn't carry a whole file / huge log.
+fn truncate(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        s.truncate(max);
+        s.push_str("\n… (truncated)");
+    }
+    s
+}
+
 /// Stateful parser over a CLI's stdout lines.
 struct CliParser {
     kind: CliKind,
     saw_text: bool,
     stopped: bool,
+    /// Working directory reported by Claude Code's `system/init`, attached to activity.
+    cwd: Option<String>,
 }
 
 impl CliParser {
@@ -241,6 +280,7 @@ impl CliParser {
             kind,
             saw_text: false,
             stopped: false,
+            cwd: None,
         }
     }
 
@@ -262,14 +302,68 @@ impl CliParser {
         };
         let mut out = Vec::new();
         match v.get("type").and_then(Value::as_str) {
+            // `system`/`init` carries the working directory the CLI is operating in.
+            Some("system") => {
+                if let Some(c) = v.get("cwd").and_then(Value::as_str) {
+                    self.cwd = Some(c.to_string());
+                }
+            }
             Some("assistant") => {
                 if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
                     for b in blocks {
-                        if b.get("type").and_then(Value::as_str) == Some("text") {
-                            if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                self.saw_text = true;
-                                out.push(ProviderEvent::TextDelta(t.to_string()));
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                    self.saw_text = true;
+                                    out.push(ProviderEvent::TextDelta(t.to_string()));
+                                }
                             }
+                            // A tool the CLI is about to run itself — surface what/where.
+                            Some("tool_use") => {
+                                let id = b
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let name = b
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let null = Value::Null;
+                                let (summary, path) =
+                                    claude_tool_summary(&name, b.get("input").unwrap_or(&null));
+                                out.push(ProviderEvent::ToolActivityStart {
+                                    id,
+                                    tool: name,
+                                    summary,
+                                    cwd: self.cwd.clone(),
+                                    path,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // `user` messages carry the `tool_result` for a prior `tool_use`.
+            Some("user") => {
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let id = b
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            let null = Value::Null;
+                            let output = claude_result_text(b.get("content").unwrap_or(&null));
+                            let ok = !b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            out.push(ProviderEvent::ToolActivityEnd {
+                                id,
+                                output: truncate(output, 4000),
+                                ok,
+                            });
                         }
                     }
                 }
@@ -345,6 +439,42 @@ mod tests {
             .parse_line(r#"{"type":"system","subtype":"init"}"#)
             .is_empty());
         assert!(p.parse_line("not json").is_empty());
+    }
+
+    #[test]
+    fn claude_surfaces_tool_activity_with_cwd() {
+        let mut p = CliParser::new(CliKind::ClaudeCode);
+        p.parse_line(r#"{"type":"system","subtype":"init","cwd":"/repo"}"#);
+        let start = p.parse_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la"}}]}}"#,
+        );
+        assert!(matches!(&start[0],
+            ProviderEvent::ToolActivityStart { tool, summary, cwd, .. }
+            if tool == "Bash" && summary == "ls -la" && cwd.as_deref() == Some("/repo")));
+        let end = p.parse_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a\nb"}]}}"#,
+        );
+        assert!(matches!(&end[0],
+            ProviderEvent::ToolActivityEnd { id, output, ok }
+            if id == "t1" && output == "a\nb" && *ok));
+    }
+
+    #[test]
+    fn claude_tool_result_error_and_block_content() {
+        let mut p = CliParser::new(CliKind::ClaudeCode);
+        let end = p.parse_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"boom"}],"is_error":true}]}}"#,
+        );
+        assert!(matches!(&end[0],
+            ProviderEvent::ToolActivityEnd { output, ok, .. } if output == "boom" && !*ok));
+    }
+
+    #[test]
+    fn claude_file_tool_summary_is_path() {
+        let (s, path) =
+            claude_tool_summary("Edit", &serde_json::json!({"file_path":"/repo/ws.rs"}));
+        assert_eq!(s, "/repo/ws.rs");
+        assert_eq!(path.as_deref(), Some("/repo/ws.rs"));
     }
 
     #[test]

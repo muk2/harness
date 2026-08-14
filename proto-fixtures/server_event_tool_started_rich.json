@@ -1,0 +1,1 @@
+{ "type": "event", "seq": 11, "session": "s_9f2c", "ts": "2026-08-06T14:02:22Z", "event": { "type": "tool.started", "call_id": "toolu_1", "tool": "Edit", "summary": "crates/harnessd/src/ws.rs", "cwd": "/repo", "path": "crates/harnessd/src/ws.rs" } }

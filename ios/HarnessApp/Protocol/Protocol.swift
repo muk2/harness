@@ -253,7 +253,7 @@ public enum Event: Codable, Equatable, Sendable {
     case toolApprovalRequired(callId: String, summary: String, preview: ToolPreview?, reversibility: Reversibility, expiresAt: Timestamp)
     case toolApproved(callId: String, by: String)
     case toolDenied(callId: String, by: String, note: String?)
-    case toolStarted(callId: String)
+    case toolStarted(callId: String, tool: String?, summary: String?, cwd: String?, path: String?)
     case toolOutput(callId: String, chunk: String)
     case toolFinished(callId: String, status: ToolStatus, link: String?)
     case agentStatusChanged(status: AgentStatus)
@@ -301,6 +301,7 @@ public enum Event: Codable, Equatable, Sendable {
         case summary, preview, reversibility
         case expiresAt = "expires_at"
         case by, note, chunk, status, link, usage, code, message, recoverable
+        case cwd, path
         case scope, `class`
         case planId = "plan_id"
         case steps, approved
@@ -346,7 +347,12 @@ public enum Event: Codable, Equatable, Sendable {
                 by: try c.decode(String.self, forKey: .by),
                 note: try c.decodeIfPresent(String.self, forKey: .note))
         case "tool.started":
-            self = .toolStarted(callId: try c.decode(String.self, forKey: .callId))
+            self = .toolStarted(
+                callId: try c.decode(String.self, forKey: .callId),
+                tool: try c.decodeIfPresent(String.self, forKey: .tool),
+                summary: try c.decodeIfPresent(String.self, forKey: .summary),
+                cwd: try c.decodeIfPresent(String.self, forKey: .cwd),
+                path: try c.decodeIfPresent(String.self, forKey: .path))
         case "tool.output":
             self = .toolOutput(
                 callId: try c.decode(String.self, forKey: .callId),
@@ -420,8 +426,12 @@ public enum Event: Codable, Equatable, Sendable {
             try c.encode(callId, forKey: .callId)
             try c.encode(by, forKey: .by)
             try c.encodeIfPresent(note, forKey: .note)
-        case .toolStarted(let callId):
+        case .toolStarted(let callId, let tool, let summary, let cwd, let path):
             try c.encode(callId, forKey: .callId)
+            try c.encodeIfPresent(tool, forKey: .tool)
+            try c.encodeIfPresent(summary, forKey: .summary)
+            try c.encodeIfPresent(cwd, forKey: .cwd)
+            try c.encodeIfPresent(path, forKey: .path)
         case .toolOutput(let callId, let chunk):
             try c.encode(callId, forKey: .callId)
             try c.encode(chunk, forKey: .chunk)
