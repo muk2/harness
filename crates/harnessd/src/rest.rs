@@ -22,11 +22,15 @@ pub async fn health(State(st): State<AppState>) -> impl IntoResponse {
         })
         .collect();
 
-    let all_ok = providers.iter().all(|p| p.status == "ok");
+    let workspace_ok = st.runtime.workspace_writable();
+    let all_ok = providers.iter().all(|p| p.status == "ok") && workspace_ok;
     let body = HealthResponse {
         status: if all_ok { "ok" } else { "degraded" }.to_string(),
         version: st.version.to_string(),
         uptime_secs: st.uptime_secs(),
+        tools: st.runtime.tool_count(),
+        presets: st.runtime.preset_count(),
+        workspace_ok,
         providers,
     };
     Json(body)
@@ -37,6 +41,12 @@ pub struct HealthResponse {
     status: String,
     version: String,
     uptime_secs: u64,
+    /// Tools available across all sources.
+    tools: usize,
+    /// Presets loaded.
+    presets: usize,
+    /// Whether the sandboxed workspace is writable.
+    workspace_ok: bool,
     providers: Vec<ProviderHealth>,
 }
 
@@ -92,19 +102,24 @@ pub struct CreateSessionBody {
     title: String,
     #[serde(default)]
     provider: Option<String>,
+    /// Optional preset id; binds the session to that preset's tool policy (§7.1).
+    #[serde(default)]
+    preset: Option<String>,
 }
 fn default_title() -> String {
     "New session".to_string()
 }
 
-/// `POST /v1/sessions` — create a session (provider optional; defaults to `main`).
+/// `POST /v1/sessions` — create a session (provider + preset optional).
 pub async fn create_session(
     State(st): State<AppState>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let id = st
-        .runtime
-        .create_session(&body.title, body.provider.as_deref())?;
+    let id = st.runtime.create_session_with_preset(
+        &body.title,
+        body.provider.as_deref(),
+        body.preset.as_deref(),
+    )?;
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
@@ -124,12 +139,12 @@ pub async fn session_events(
     Ok(Json(events))
 }
 
-/// `GET /v1/providers` — configured providers and enabled state.
+/// `GET /v1/providers` — providers (config + runtime overlay) with credential status.
 pub async fn list_providers(State(st): State<AppState>) -> impl IntoResponse {
+    let main = st.runtime.config().roles.main.clone();
     let providers: Vec<_> = st
         .runtime
-        .config()
-        .providers
+        .all_providers()
         .iter()
         .map(|p| {
             serde_json::json!({
@@ -137,24 +152,149 @@ pub async fn list_providers(State(st): State<AppState>) -> impl IntoResponse {
                 "kind": p.kind,
                 "model": p.model,
                 "enabled": p.enabled,
+                "has_key": st.runtime.provider_has_key(p),
+                "is_main": main.as_deref() == Some(p.id.as_str()),
             })
         })
         .collect();
     Json(providers)
 }
 
-/// Pairing — scaffolded (design doc §8). Returns 501 until the device-token flow lands.
-pub async fn pair_start() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        "pairing lands in M4 (design doc §8)",
-    )
+#[derive(Deserialize)]
+pub struct AddProviderBody {
+    id: String,
+    kind: harness_core::config::ProviderKind,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
 }
-pub async fn pair_complete() -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        "pairing lands in M4 (design doc §8)",
-    )
+
+/// `POST /v1/providers` — add or update a provider from a client (the TUI provider
+/// screen). An `api_key`, if present, is stored in the secret store (never echoed back).
+pub async fn add_provider(
+    State(st): State<AppState>,
+    Json(body): Json<AddProviderBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cfg = harness_core::config::ProviderConfig {
+        id: body.id.clone(),
+        kind: body.kind,
+        model: body.model,
+        api_key_env: None,
+        base_url: body.base_url,
+        command: body.command,
+        extra_args: Vec::new(),
+        enabled: true,
+    };
+    st.runtime.add_or_update_provider(cfg, body.api_key)?;
+    Ok(Json(serde_json::json!({ "id": body.id, "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct SetKeyBody {
+    api_key: String,
+}
+
+/// `POST /v1/providers/:id/key` — set/replace a provider's API key (secret store).
+pub async fn set_provider_key(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetKeyBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    st.runtime.set_provider_key(&id, &body.api_key)?;
+    Ok(Json(serde_json::json!({ "id": id, "ok": true })))
+}
+
+/// `GET /v1/presets` — the preset catalog with enabled/schedule state (§7.1).
+pub async fn list_presets(State(st): State<AppState>) -> impl IntoResponse {
+    let presets: Vec<_> = st
+        .runtime
+        .presets()
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.meta.id,
+                "name": p.meta.name,
+                "description": p.meta.description,
+                "scheduled": p.schedule.enabled,
+            })
+        })
+        .collect();
+    Json(presets)
+}
+
+/// `GET /v1/presets/:id/requirements` — the connect-this-service checklist (§7.2).
+pub async fn preset_requirements(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let preset = st
+        .runtime
+        .preset(&id)
+        .ok_or_else(|| harness_core::CoreError::Config(format!("unknown preset `{id}`")))?;
+    let reqs = preset.requirements(&st.runtime.available_namespaces());
+    Ok(Json(serde_json::json!({
+        "id": preset.meta.id,
+        "name": preset.meta.name,
+        "requirements": reqs,
+    })))
+}
+
+/// `POST /v1/pair/start` — mint a one-time 8-digit pairing code (5-min TTL, §8). Only
+/// the code's hash is stored. Normally invoked via `harnessd pair`, but exposed for
+/// clients that drive their own "add device" flow.
+pub async fn pair_start(State(st): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let code = crate::auth::generate_code();
+    let expires_at = (time::OffsetDateTime::now_utc() + time::Duration::minutes(5))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    st.runtime
+        .store()
+        .add_pairing_code(&crate::auth::hash(&code), &expires_at)?;
+    Ok(Json(serde_json::json!({
+        "code": code,
+        "expires_at": expires_at,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct PairCompleteBody {
+    code: String,
+    #[serde(default = "default_device_name")]
+    device_name: String,
+}
+fn default_device_name() -> String {
+    "device".to_string()
+}
+
+/// `POST /v1/pair/complete` — exchange a valid pairing code for a long-lived device
+/// token (§8). The code is consumed (single-use); only the token's hash is stored, so
+/// the token value is returned exactly once here and never recoverable afterward.
+pub async fn pair_complete(
+    State(st): State<AppState>,
+    Json(body): Json<PairCompleteBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let ok = st
+        .runtime
+        .store()
+        .consume_pairing_code(&crate::auth::hash(&body.code), &now)?;
+    if !ok {
+        return Err(
+            harness_core::CoreError::Config("invalid or expired pairing code".into()).into(),
+        );
+    }
+    let token = crate::auth::random_hex(32);
+    st.runtime
+        .store()
+        .add_device(&crate::auth::hash(&token), &body.device_name)?;
+    Ok(Json(serde_json::json!({ "device_token": token })))
 }
 
 /// Maps a [`harness_core::CoreError`] onto an HTTP response with a stable code.

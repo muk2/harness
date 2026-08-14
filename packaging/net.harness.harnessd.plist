@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- launchd agent for harnessd (macOS).
+     Install: cp to ~/Library/LaunchAgents/net.harness.harnessd.plist
+              launchctl load -w ~/Library/LaunchAgents/net.harness.harnessd.plist
+     Replace USERNAME below, or let install.sh template it. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>            <string>net.harness.harnessd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/USERNAME/.local/bin/harnessd</string>
+        <string>serve</string>
+    </array>
+    <key>KeepAlive</key>        <true/>
+    <key>RunAtLoad</key>        <true/>
+    <key>StandardOutPath</key>  <string>/Users/USERNAME/Library/Logs/harnessd.log</string>
+    <key>StandardErrorPath</key><string>/Users/USERNAME/Library/Logs/harnessd.log</string>
+    <key>EnvironmentVariables</key>
+    <dict><key>RUST_LOG</key><string>info</string></dict>
+</dict>
+</plist>

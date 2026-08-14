@@ -24,7 +24,9 @@ typically a `100.x.y.z` address or a MagicDNS name (see `HarnessApp.swift` and
 ```
 ios/
 ├── HarnessApp/
+│   ├── project.yml                 XcodeGen spec — the .xcodeproj is generated from this
 │   ├── HarnessApp.swift            @main App entry; owns the DaemonClient
+│   ├── Assets.xcassets             app icon + accent color
 │   ├── Protocol/
 │   │   └── Protocol.swift          Codable mirror of crates/harness-proto
 │   ├── Client/
@@ -38,6 +40,31 @@ ios/
 │   └── FixtureTests.swift          protocol parity contract test
 └── README.md
 ```
+
+## Building — the project is generated (XcodeGen)
+
+The `.xcodeproj` is **not committed**; it is generated from `HarnessApp/project.yml` so
+the build is reproducible and CI-runnable (CI can't hand-edit a `.xcodeproj`). One-time:
+
+```sh
+brew install xcodegen
+cd ios/HarnessApp && xcodegen generate      # -> HarnessApp.xcodeproj
+open HarnessApp.xcodeproj                    # or build headless below
+```
+
+Headless build + test on a simulator (no signing needed):
+
+```sh
+xcodebuild test \
+  -project ios/HarnessApp/HarnessApp.xcodeproj \
+  -scheme HarnessApp \
+  -destination 'platform=iOS Simulator,name=iPhone 17' \
+  CODE_SIGNING_ALLOWED=NO
+```
+
+When you add or rename source files, edit `project.yml` (or just re-run `xcodegen
+generate` — folder-based source paths are picked up automatically) rather than editing
+the project in Xcode; the generated project is disposable.
 
 ## The protocol parity contract
 
@@ -69,31 +96,30 @@ as a *Copy Bundle Resources* phase of the test target and switch the lookup in
 ## Continuous integration
 
 CI runs on the **`macos-m4` Forgejo runner** (native Apple silicon; no simulator
-farm or Linux). The test job is:
+farm or Linux). The `ios` job in `.forgejo/workflows/ci.yml` runs `xcodegen generate`
+then `xcodebuild test` against an iOS 26.5 simulator — this builds the app and runs
+`FixtureTests`, which enforces protocol parity with the Rust crate on every push.
 
-```sh
-xcodebuild -scheme HarnessApp \
-  -destination 'generic/platform=iOS Simulator' \
-  build test
-```
+## TestFlight
 
-This builds the app and runs `FixtureTests`, which is what enforces protocol parity
-with the Rust crate on every push.
+`.forgejo/workflows/release-ios.yml` archives the app and uploads it to TestFlight. It
+triggers on a `ios-v*` tag push or manual dispatch, and is **inert until you add the
+Apple secrets** (it logs a notice and exits 0 otherwise). What only you can do:
 
-## TODO — open in Xcode
+1. Enroll in the **Apple Developer Program** ($99/yr).
+2. In **App Store Connect**, register an app record for bundle id `com.bruv.HarnessApp`
+   (change the id in `project.yml` + the workflow if you prefer another).
+3. Create an **App Store Connect API key** (Users & Access → Integrations → App Store
+   Connect API), download the `AuthKey_XXXX.p8` **once**, and note the Key ID + Issuer ID.
+4. Add these repo secrets (Forgejo → Settings → Actions → Secrets):
 
-There is intentionally **no `.xcodeproj` / `.xcworkspace` checked in yet** — these are
-just the source files. To make them buildable, do one of:
+   | Secret | Value |
+   |---|---|
+   | `APPLE_TEAM_ID` | 10-char Team ID (Developer → Membership) |
+   | `APP_STORE_CONNECT_KEY_ID` | the API Key ID |
+   | `APP_STORE_CONNECT_ISSUER_ID` | the Issuer ID |
+   | `APP_STORE_CONNECT_KEY_P8_B64` | `base64 -i AuthKey_XXXX.p8` |
 
-1. **Xcode project (recommended, simplest to start):** create a new iOS App project
-   named `HarnessApp`, then add the `HarnessApp/` group as the app target's sources
-   and `HarnessAppTests/FixtureTests.swift` to a Unit Testing bundle target. Set the
-   deployment target to iOS 26, enable the Swift 6 language mode, and add `@testable
-   import HarnessApp`. Commit the generated `.xcodeproj` so the `xcodebuild` command
-   above resolves the `HarnessApp` scheme.
-2. **Swift Package (alternative):** wrap these sources in a `Package.swift` with an
-   app target and a test target, and generate the Xcode project from SPM. The fixture
-   test would then locate fixtures via `Bundle.module` (see the note above).
-
-Until that project/package is added, treat this directory as the canonical source of
-the iOS client; the files compile as-is against the iOS 26 SDK / Swift 6.
+Then `git tag ios-v0.1.0 && git push --tags` (or run the workflow manually) ships a
+build to TestFlight. Signing is fully automatic via the API key
+(`-allowProvisioningUpdates`); no certificates or profiles to manage by hand.

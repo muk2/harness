@@ -4,7 +4,6 @@ use crate::{rest, ws};
 use axum::routing::{get, post};
 use axum::Router;
 use harness_core::Runtime;
-use std::sync::Arc;
 use std::time::Instant;
 use tower_http::trace::TraceLayer;
 
@@ -15,45 +14,41 @@ pub struct AppState {
     pub started: Instant,
     /// Daemon version string reported in the handshake / `/v1/version`.
     pub version: &'static str,
-    /// Device-token auth. `None` = accept any client (same-machine / trusted tailnet,
-    /// M1 default). Pairing (§8) populates this in a later milestone.
-    pub auth: Arc<Auth>,
-}
-
-/// Placeholder auth surface. In M1 it is permissive; the shape is here so the WS
-/// handshake already threads a token and pairing can tighten it without churn.
-pub struct Auth {
-    require_token: bool,
-    // Hashed device tokens live here once pairing lands (design doc §8).
-}
-
-impl Auth {
-    pub fn permissive() -> Self {
-        Auth {
-            require_token: false,
-        }
-    }
-
-    /// Whether a hello with this (optional) token is allowed to connect.
-    pub fn accepts(&self, _token: Option<&str>) -> bool {
-        // M1: trust the tailnet/localhost boundary. When `require_token` is enabled by
-        // pairing, this checks the hashed token set.
-        !self.require_token
-    }
+    /// When true, a client must present a valid paired device token (design doc §8).
+    /// Default false: trust the loopback/Tailscale boundary until pairing is enabled.
+    pub require_pairing: bool,
 }
 
 impl AppState {
     pub fn new(runtime: Runtime) -> Self {
+        let require_pairing = runtime.config().server.require_pairing;
         AppState {
             runtime,
             started: Instant::now(),
             version: env!("CARGO_PKG_VERSION"),
-            auth: Arc::new(Auth::permissive()),
+            require_pairing,
         }
     }
 
     pub fn uptime_secs(&self) -> u64 {
         self.started.elapsed().as_secs()
+    }
+
+    /// Whether a hello with this (optional) device token may connect. With pairing off,
+    /// everything on the trusted boundary is accepted; with pairing on, the token's hash
+    /// must be a registered device (§8).
+    pub fn accepts_token(&self, token: Option<&str>) -> bool {
+        if !self.require_pairing {
+            return true;
+        }
+        match token {
+            Some(t) => self
+                .runtime
+                .store()
+                .device_hash_exists(&crate::auth::hash(t))
+                .unwrap_or(false),
+            None => false,
+        }
     }
 }
 
@@ -70,8 +65,18 @@ pub fn router(state: AppState) -> Router {
             get(rest::list_sessions).post(rest::create_session),
         )
         .route("/v1/sessions/:id/events", get(rest::session_events))
-        // Providers (read-only in M1).
-        .route("/v1/providers", get(rest::list_providers))
+        // Providers: list (with credential status) + add/update + set-key (§3, TUI setup).
+        .route(
+            "/v1/providers",
+            get(rest::list_providers).post(rest::add_provider),
+        )
+        .route("/v1/providers/:id/key", post(rest::set_provider_key))
+        // Presets: catalog + setup checklist (§7.1–7.2).
+        .route("/v1/presets", get(rest::list_presets))
+        .route(
+            "/v1/presets/:id/requirements",
+            get(rest::preset_requirements),
+        )
         // Pairing endpoints are scaffolded; they return 501 until §8 lands.
         .route("/v1/pair/start", post(rest::pair_start))
         .route("/v1/pair/complete", post(rest::pair_complete))

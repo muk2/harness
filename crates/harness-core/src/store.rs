@@ -10,7 +10,7 @@
 //! if contention ever shows up — the public API here would not change.
 
 use crate::error::Result;
-use harness_proto::{Event, EventEnvelope, Seq};
+use harness_proto::{ApprovalClass, Event, EventEnvelope, Seq};
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -72,6 +72,31 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session, seq);
+
+            -- Progressive-trust grants (design doc §7.3): "always allow this tool on
+            -- this scope". Keyed by (tool, scope) so trust never generalizes.
+            CREATE TABLE IF NOT EXISTS trust (
+                tool        TEXT NOT NULL,
+                scope       TEXT NOT NULL,
+                class       TEXT NOT NULL,
+                granted_by  TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (tool, scope)
+            );
+
+            -- Paired devices (design doc §8). Only the SHA-256 *hash* of a device token
+            -- is stored, never the token itself; revocation deletes the row.
+            CREATE TABLE IF NOT EXISTS devices (
+                token_hash  TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                created_at  TEXT NOT NULL
+            );
+
+            -- One-time pairing codes (5-min TTL). Only the code's hash is stored.
+            CREATE TABLE IF NOT EXISTS pairing_codes (
+                code_hash   TEXT PRIMARY KEY,
+                expires_at  TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(Store {
@@ -199,6 +224,166 @@ impl Store {
         )?;
         Ok(n > 0)
     }
+
+    // ── Progressive trust (§7.3) ──────────────────────────────────────────────
+
+    /// Record (or replace) a trust grant for a tool on a scope.
+    pub fn grant_trust(
+        &self,
+        tool: &str,
+        scope: &str,
+        class: ApprovalClass,
+        by: &str,
+    ) -> Result<()> {
+        let now = Self::now();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO trust (tool, scope, class, granted_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(tool, scope) DO UPDATE SET class=excluded.class, granted_by=excluded.granted_by, created_at=excluded.created_at",
+            rusqlite::params![tool, scope, class_to_str(class), by, now],
+        )?;
+        Ok(())
+    }
+
+    /// The trusted class for a tool on a scope, if a grant exists.
+    pub fn find_trust(&self, tool: &str, scope: &str) -> Result<Option<ApprovalClass>> {
+        let conn = self.conn.lock().unwrap();
+        let row: rusqlite::Result<String> = conn.query_row(
+            "SELECT class FROM trust WHERE tool = ?1 AND scope = ?2",
+            rusqlite::params![tool, scope],
+            |r| r.get(0),
+        );
+        match row {
+            Ok(s) => Ok(class_from_str(&s)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// All trust grants, for `trust list`.
+    pub fn list_trust(&self) -> Result<Vec<TrustGrant>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT tool, scope, class, granted_by, created_at FROM trust ORDER BY tool, scope",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TrustGrant {
+                tool: row.get(0)?,
+                scope: row.get(1)?,
+                class: row.get::<_, String>(2)?,
+                granted_by: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Revoke a grant. Returns whether a row was removed.
+    pub fn revoke_trust(&self, tool: &str, scope: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM trust WHERE tool = ?1 AND scope = ?2",
+            rusqlite::params![tool, scope],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ── Devices & pairing (§8) ────────────────────────────────────────────────
+
+    /// Register a paired device by the hash of its token.
+    pub fn add_device(&self, token_hash: &str, name: &str) -> Result<()> {
+        let now = Self::now();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO devices (token_hash, name, created_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![token_hash, name, now],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a device token hash is registered (used by the WS auth check).
+    pub fn device_hash_exists(&self, token_hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE token_hash = ?1",
+            [token_hash],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// List paired devices (name, created_at).
+    pub fn list_devices(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name, created_at FROM devices ORDER BY created_at")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Revoke a device by name. Returns how many rows were removed.
+    pub fn revoke_device(&self, name: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM devices WHERE name = ?1", [name])?)
+    }
+
+    /// Store a one-time pairing code (by hash) with an expiry timestamp.
+    pub fn add_pairing_code(&self, code_hash: &str, expires_at: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO pairing_codes (code_hash, expires_at) VALUES (?1, ?2)",
+            rusqlite::params![code_hash, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Consume a pairing code: succeeds once if it exists and `now` < expiry. Deletes
+    /// the row regardless so a code can never be used twice.
+    pub fn consume_pairing_code(&self, code_hash: &str, now: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let expires: rusqlite::Result<String> = conn.query_row(
+            "SELECT expires_at FROM pairing_codes WHERE code_hash = ?1",
+            [code_hash],
+            |r| r.get(0),
+        );
+        conn.execute(
+            "DELETE FROM pairing_codes WHERE code_hash = ?1",
+            [code_hash],
+        )?;
+        match expires {
+            Ok(exp) => Ok(now < exp.as_str()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// A trust grant row, for `trust list`.
+#[derive(Debug, Clone)]
+pub struct TrustGrant {
+    pub tool: String,
+    pub scope: String,
+    pub class: String,
+    pub granted_by: String,
+    pub created_at: String,
+}
+
+fn class_to_str(c: ApprovalClass) -> &'static str {
+    match c {
+        ApprovalClass::Auto => "auto",
+        ApprovalClass::Notify => "notify",
+        ApprovalClass::Approve => "approve",
+        ApprovalClass::Forbid => "forbid",
+    }
+}
+
+fn class_from_str(s: &str) -> Option<ApprovalClass> {
+    match s {
+        "auto" => Some(ApprovalClass::Auto),
+        "notify" => Some(ApprovalClass::Notify),
+        "approve" => Some(ApprovalClass::Approve),
+        "forbid" => Some(ApprovalClass::Forbid),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -235,6 +420,37 @@ mod tests {
         let tail = store.events_since("s_1", 1).unwrap();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].seq, 2);
+    }
+
+    #[test]
+    fn devices_and_pairing_codes() {
+        let store = Store::open_in_memory().unwrap();
+        // Device register / exists / revoke.
+        store.add_device("hash_a", "phone").unwrap();
+        assert!(store.device_hash_exists("hash_a").unwrap());
+        assert!(!store.device_hash_exists("hash_b").unwrap());
+        assert_eq!(store.list_devices().unwrap().len(), 1);
+        assert_eq!(store.revoke_device("phone").unwrap(), 1);
+        assert!(!store.device_hash_exists("hash_a").unwrap());
+
+        // Pairing code: valid before expiry, single-use, expired rejected.
+        store
+            .add_pairing_code("code1", "2999-01-01T00:00:00Z")
+            .unwrap();
+        assert!(store
+            .consume_pairing_code("code1", "2026-01-01T00:00:00Z")
+            .unwrap());
+        // Second use fails (consumed).
+        assert!(!store
+            .consume_pairing_code("code1", "2026-01-01T00:00:00Z")
+            .unwrap());
+
+        store
+            .add_pairing_code("code2", "2000-01-01T00:00:00Z")
+            .unwrap();
+        assert!(!store
+            .consume_pairing_code("code2", "2026-01-01T00:00:00Z")
+            .unwrap());
     }
 
     #[test]

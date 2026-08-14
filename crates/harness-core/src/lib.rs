@@ -21,11 +21,16 @@
 
 pub mod config;
 pub mod error;
+pub mod policy;
+pub mod preset;
 pub mod provider;
 pub mod runtime;
+pub mod secret;
 pub mod store;
+pub mod tool;
 
 pub use config::Config;
 pub use error::{CoreError, Result};
+pub use policy::ToolPolicy;
 pub use runtime::Runtime;
 pub use store::Store;

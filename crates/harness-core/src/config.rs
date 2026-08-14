@@ -23,10 +23,52 @@ pub struct Config {
     /// Owner display name surfaced in the handshake.
     #[serde(default = "default_user_name")]
     pub user_name: String,
+    /// Root directory the built-in fs/shell tools are sandboxed to (design doc §8).
+    /// Relative paths resolve against the config dir.
+    #[serde(default = "default_workspace")]
+    pub workspace: PathBuf,
+    /// Directory of preset manifests (`*.toml`). Defaults to `presets` next to the
+    /// binary / config; user copies live in the config dir.
+    #[serde(default = "default_presets_dir")]
+    pub presets_dir: PathBuf,
+    /// MCP servers to connect as tool sources (design doc §4). Each becomes a tool
+    /// namespace (`<id>.<tool>`) gated by the same allowlist-first policy.
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
+}
+
+/// An MCP server the daemon connects as a tool source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    /// Namespace for this server's tools (e.g. `github` → `github.list_repos`).
+    pub id: String,
+    /// Transport. Only `stdio` is implemented; `http` is a documented follow-up.
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    /// The server command to spawn (stdio transport).
+    pub command: String,
+    /// Arguments for the server command.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Kill-switch, like providers.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_transport() -> String {
+    "stdio".to_string()
+}
+
+fn default_presets_dir() -> PathBuf {
+    PathBuf::from("presets")
 }
 
 fn default_user_name() -> String {
     "user".to_string()
+}
+
+fn default_workspace() -> PathBuf {
+    PathBuf::from("workspace")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +79,10 @@ pub struct ServerConfig {
     /// SQLite database path. Relative paths resolve against the config dir.
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
+    /// When true, every client must present a valid paired device token (§8). Default
+    /// false: trust the loopback/Tailscale boundary until pairing is set up.
+    #[serde(default)]
+    pub require_pairing: bool,
 }
 
 fn default_bind() -> String {
@@ -51,6 +97,7 @@ impl Default for ServerConfig {
         Self {
             bind: default_bind(),
             db_path: default_db_path(),
+            require_pairing: false,
         }
     }
 }
@@ -71,6 +118,16 @@ pub struct ProviderConfig {
     /// Base URL override (proxies, self-hosted, Ollama, OpenRouter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// For the CLI backends (`claude_cli` / `codex_cli`): the binary to spawn. Defaults
+    /// to `claude` / `codex` on PATH. Auth is inherited from that CLI's own login —
+    /// the harness never handles the subscription token (design doc §3.2 family B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra args passed to the CLI backend. Delegated mode runs the CLI's *own* tools
+    /// under your account; to let it run tools non-interactively add e.g.
+    /// `["--permission-mode", "acceptEdits"]` or `["--dangerously-skip-permissions"]`.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
     /// Kill-switch: a disabled provider is treated as absent (design doc §3 policy note).
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -88,6 +145,11 @@ pub enum ProviderKind {
     Anthropic,
     /// OpenAI-compatible endpoint (OpenAI, OpenRouter, Groq, Ollama, …).
     OpenAiCompatible,
+    /// Delegated: drive the official Claude Code CLI (`claude`) as a subprocess. Uses
+    /// the CLI's own login — the subscription path (design doc §3.2 family B).
+    ClaudeCli,
+    /// Delegated: drive OpenAI's Codex CLI (`codex`) as a subprocess.
+    CodexCli,
     /// A deterministic in-process provider used for tests and offline demos.
     Mock,
 }
@@ -126,6 +188,8 @@ impl Config {
                 model: "mock-1".to_string(),
                 api_key_env: None,
                 base_url: None,
+                command: None,
+                extra_args: Vec::new(),
                 enabled: true,
             }],
             roles: RoleMap {
@@ -133,6 +197,9 @@ impl Config {
                 fast: Some("mock".to_string()),
             },
             user_name: default_user_name(),
+            workspace: std::env::temp_dir().join("harness-workspace"),
+            presets_dir: default_presets_dir(),
+            services: Vec::new(),
         }
     }
 

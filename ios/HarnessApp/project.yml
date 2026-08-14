@@ -1,0 +1,75 @@
+# XcodeGen spec — the iOS app project is *generated* from this file, so it's
+# reproducible and CI-runnable (CI can't open Xcode to hand-edit a .xcodeproj).
+#
+#   cd ios/HarnessApp && xcodegen generate   # -> HarnessApp.xcodeproj
+#
+# The generated .xcodeproj is a build artifact and is git-ignored; this file is the
+# source of truth. See ios/README.md.
+name: HarnessApp
+options:
+  bundleIdPrefix: com.bruv
+  deploymentTarget:
+    iOS: "26.5"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    # Simulator + CI builds don't need signing; set your team locally / in the
+    # release workflow for device builds + TestFlight.
+    CODE_SIGN_STYLE: Automatic
+    # DEVELOPMENT_TEAM: <your 10-char Team ID>   # set for device/TestFlight builds
+
+targets:
+  HarnessApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: HarnessApp.swift          # @main app entry
+      - path: Client                    # DaemonClient (WS + REST)
+      - path: Protocol                  # the Codable protocol mirror
+      - path: Views                     # ContentView, TranscriptView, ApprovalCard, PairingView
+      - path: Assets.xcassets           # app icon + accent color
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bruv.HarnessApp
+        # Supplementary plist (ATS for plain-HTTP daemon); GENERATE_INFOPLIST_FILE
+        # merges the INFOPLIST_KEY_* settings below into it.
+        INFOPLIST_FILE: Info.plist
+        INFOPLIST_KEY_NSCameraUsageDescription: "Scan the pairing QR code shown by `harnessd pair`."
+        # App Store requires both. MARKETING_VERSION -> CFBundleShortVersionString,
+        # CURRENT_PROJECT_VERSION -> CFBundleVersion. CI overrides the build number
+        # per run so each TestFlight upload is unique.
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: true
+        INFOPLIST_KEY_UILaunchScreen_Generation: true
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # App Store requires orientations declared (iPad multitasking needs all four).
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        # Only standard TLS (exempt) — declares export-compliance so TestFlight
+        # builds don't stall on the "Missing Compliance" prompt.
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: "NO"
+
+  HarnessAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ../HarnessAppTests        # FixtureTests.swift (protocol parity)
+    dependencies:
+      - target: HarnessApp              # @testable import HarnessApp + test host
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bruv.HarnessAppTests
+
+schemes:
+  HarnessApp:
+    build:
+      targets:
+        HarnessApp: all
+        HarnessAppTests: [test]
+    test:
+      targets:
+        - HarnessAppTests

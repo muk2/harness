@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Supplementary Info.plist merged with the Xcode-generated one (GENERATE_INFOPLIST_FILE
+  stays on; the flat INFOPLIST_KEY_* settings in project.yml are appended to this).
+  The daemon is reached over Tailscale on plain HTTP/WebSocket, so App Transport
+  Security must allow non-TLS loads.
+-->
+<plist version="1.0">
+<dict>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+  </dict>
+</dict>
+</plist>

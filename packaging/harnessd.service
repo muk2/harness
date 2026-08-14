@@ -1,0 +1,20 @@
+# systemd user unit for harnessd (Linux).
+# Install: cp to ~/.config/systemd/user/harnessd.service
+#          systemctl --user daemon-reload && systemctl --user enable --now harnessd
+# `install.sh` writes this automatically.
+[Unit]
+Description=harness daemon (self-hosted agentic harness)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# %h expands to the user's home dir.
+ExecStart=%h/.local/bin/harnessd serve
+Restart=on-failure
+RestartSec=3
+# Bind only loopback/Tailscale; never a public interface.
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,35 @@
+# Developer — a full-access coding agent (à la an unrestricted terminal agent).
+#
+# This preset trades the conservative allowlist-first posture for FREEDOM: the agent
+# may run nearly any shell command and read/write files, so it can build, test, edit,
+# and explore like you would in your own terminal. Guardrails that remain:
+#   * a catastrophic-command denylist in the shell tool (rm -rf /, mkfs, fork bombs…)
+#     that blocks the worst shapes regardless of policy;
+#   * everything is sandboxed to the daemon's `workspace` dir — point it at the project
+#     you want the agent to work in (config: `workspace = "/path/to/project"`).
+#
+# Tools are `notify` (run + tell you) rather than `approve` (block). On the FIRST run a
+# session is in rehearsal mode so notify escalates to approve once; after that it flows.
+# Toggle auto-approve (Ctrl-A in the TUI) for zero-friction, fully-autonomous operation.
+
+[preset]
+id = "developer"
+name = "Developer (full access)"
+description = "Unrestricted coding agent: run commands, edit files, build & test. Guarded by a catastrophic-command denylist + workspace sandbox."
+
+[providers]
+main = "role:main"
+fast = "role:fast"
+
+[[services]]
+mcp = "shell"
+
+[tool_policy]
+default = "notify"          # run + inform (not block)
+"fs.read"    = "auto"       # reads are free
+"fs.list"    = "auto"
+"fs.write"   = "notify"
+"shell.exec" = "notify"     # full shell — guarded by the denylist, not per-command gating
+
+[schedule]
+enabled = false
