@@ -170,6 +170,7 @@ jobs:
           DEST=${DEST:-iPhone 17}
           echo "Simulator: $DEST"
           run_tests() {
+            rm -rf "$RUNNER_TEMP/ios-tests.xcresult"   # must not pre-exist on a retry
             xcrun simctl shutdown all 2>/dev/null || true
             xcodebuild test \
               -project ios/HarnessApp/HarnessApp.xcodeproj \
