@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core runtime for harnessd: provider layer, session store (SQLite event log), and the agent loop."
 
 [dependencies]
