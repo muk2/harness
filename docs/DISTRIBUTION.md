@@ -33,7 +33,7 @@ Cross-compiles **`harnessd`** and **`harness-tui`** and attaches them to the rel
 Each target is packaged as `harness-<target>.tar.gz` (both binaries inside). macOS
 code-signing/notarization of these CLI binaries is a later milestone (design doc §9).
 
-### b) Published crates — `release-crates.yml` 🔜 planned (#40)
+### b) Published crates — `release-crates.yml` ✅ implemented (#40)
 Publishes the 5 workspace crates to the **Forgejo Cargo package registry** (private;
 crates.io is the public alternative), in dependency order so the index resolves:
 

@@ -17,9 +17,11 @@ authors = ["Muk"]
 repository = "http://100.113.110.34:3001/Muk/harness"
 
 [workspace.dependencies]
-# Internal
-harness-proto = { path = "crates/harness-proto" }
-harness-core = { path = "crates/harness-core" }
+# Internal. `version` + `registry` are what make these publishable: workspace builds
+# use `path`, but a published crate records the dep as `^0.1.0` from the `harness`
+# registry so downstream `cargo add` resolves it.
+harness-proto = { path = "crates/harness-proto", version = "0.1.0", registry = "harness" }
+harness-core = { path = "crates/harness-core", version = "0.1.0", registry = "harness" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

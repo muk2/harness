@@ -1,0 +1,6 @@
+# The self-hosted Forgejo Cargo package registry. `registry = "harness"` on the
+# internal crate deps resolves here; workspace builds still use the local `path`
+# (this is only consulted when the crates are fetched *from* the registry or at
+# publish time). The publish token is CARGO_REGISTRIES_HARNESS_TOKEN (CI secret).
+[registries.harness]
+index = "sparse+http://100.113.110.34:3001/api/packages/Muk/cargo/"

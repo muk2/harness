@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "The harness daemon: API server (axum WS + REST), agent runtime host, and CLI (init/pair/doctor)."
 
 [[bin]]
