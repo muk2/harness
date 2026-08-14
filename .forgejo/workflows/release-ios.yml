@@ -20,6 +20,7 @@ on:
 jobs:
   testflight:
     runs-on: macos-m4
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
