@@ -105,7 +105,19 @@ public enum ConnectionState: Equatable, Sendable {
     case disconnected
     case connecting
     case connected
+    case reconnecting
     case failed(String)
+
+    /// Short label for a status chip.
+    public var label: String {
+        switch self {
+        case .disconnected: return "offline"
+        case .connecting: return "connecting…"
+        case .connected: return "connected"
+        case .reconnecting: return "reconnecting…"
+        case .failed: return "error"
+        }
+    }
 }
 
 /// Owns the WebSocket + REST session with `harnessd`.
@@ -152,6 +164,14 @@ public final class DaemonClient: ObservableObject {
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var deviceToken: String?
+    /// True when the socket was torn down on purpose (suppresses auto-reconnect).
+    private var manualClose = false
+    /// Consecutive reconnect attempts, for exponential backoff.
+    private var reconnectAttempts = 0
+    /// The session currently subscribed, re-subscribed after a reconnect.
+    private var activeSession: String?
+    /// Highest event seq applied, so a reconnect resumes without replaying history.
+    private var lastAppliedSeq: UInt64 = 0
 
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -185,8 +205,9 @@ public final class DaemonClient: ObservableObject {
     /// Open the WebSocket and perform the handshake. Safe to call again to reconnect.
     public func connect(deviceToken: String? = nil) {
         disconnect()
+        manualClose = false
         self.deviceToken = deviceToken
-        state = .connecting
+        if case .reconnecting = state {} else { state = .connecting }
 
         let wsURL = webSocketURL()
         let task = session.webSocketTask(with: wsURL)
@@ -213,8 +234,10 @@ public final class DaemonClient: ObservableObject {
         connect(deviceToken: deviceToken)
     }
 
-    /// Tear down the socket and receive loop.
+    /// Tear down the socket and receive loop. Marks the close as intentional so the
+    /// receive loop does not schedule a reconnect.
     public func disconnect() {
+        manualClose = true
         receiveTask?.cancel()
         receiveTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
@@ -222,8 +245,30 @@ public final class DaemonClient: ObservableObject {
         state = .disconnected
     }
 
+    /// After an unexpected drop, reconnect with exponential backoff (capped ~30s) and
+    /// re-subscribe the active session. Cancelled by a manual `disconnect()`.
+    private func scheduleReconnect() {
+        guard !manualClose else { return }
+        state = .reconnecting
+        let attempt = reconnectAttempts
+        reconnectAttempts += 1
+        let delayMs = UInt64(min(30_000, 500 * (1 << min(attempt, 6))))  // 0.5s→~30s
+        let token = deviceToken
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard let self, !self.manualClose else { return }
+            self.connect(deviceToken: token)
+        }
+    }
+
     /// Encode and send a ``ClientMessage`` over the socket.
     public func send(_ message: ClientMessage) {
+        // Track the subscribed session so a reconnect can resume it.
+        switch message {
+        case .subscribe(let session, _): activeSession = session
+        case .unsubscribe: activeSession = nil
+        default: break
+        }
         guard let socket else { return }
         do {
             let data = try encoder.encode(message)
@@ -253,7 +298,7 @@ public final class DaemonClient: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled {
-                    state = .failed(error.localizedDescription)
+                    scheduleReconnect()   // unexpected drop → auto-retry with backoff
                 }
                 return
             }
@@ -272,6 +317,11 @@ public final class DaemonClient: ObservableObject {
         case .welcome(let welcome):
             self.welcome = welcome
             state = .connected
+            reconnectAttempts = 0
+            // Resume the active session where we left off (no full replay).
+            if let s = activeSession {
+                send(.subscribe(session: s, fromSeq: lastAppliedSeq == 0 ? 0 : lastAppliedSeq + 1))
+            }
         case .event(let envelope):
             apply(envelope)
         case .error(let code, let message):
@@ -290,6 +340,7 @@ public final class DaemonClient: ObservableObject {
     /// Reduce a single event envelope into the transcript / side-channel state.
     private func apply(_ envelope: EventEnvelope) {
         let seq = envelope.seq
+        lastAppliedSeq = max(lastAppliedSeq, seq)
         switch envelope.event {
         case .sessionCreated(let title, _, _):
             transcript.append(TranscriptLine(id: seq, kind: .assistant,
