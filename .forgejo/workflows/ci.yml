@@ -115,6 +115,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Self-reporting preflight: makes the *cause* of an iOS failure obvious in the
+      # run log instead of an opaque red X. Never fails the job (`|| true`).
+      - name: Preflight diagnostics
+        run: |
+          echo "user: $(whoami)   GUI session (needed for simulators):"
+          launchctl print gui/$(id -u) >/dev/null 2>&1 && echo "  ✓ Aqua/GUI session present" || echo "  ✗ NO GUI session — simulators can't boot (run act_runner as a LaunchAgent in an auto-login session, not over SSH)"
+          echo "PATH=$PATH"
+          echo "xcode-select: $(xcode-select -p 2>&1)"
+          xcodebuild -version 2>&1 | head -2 || echo "  ✗ xcodebuild not usable (license? xcode-select?)"
+          echo "tools: brew=$(command -v brew || echo MISSING)  xcodegen=$(command -v xcodegen || echo MISSING)  cargo=$(command -v cargo || echo MISSING)"
+          echo "iOS runtimes:"; xcrun simctl list runtimes 2>&1 | grep -i ios || echo "  ✗ no iOS simulator runtime"
+          echo "license check:"; xcodebuild -checkFirstLaunchStatus 2>&1 || echo "  ✗ Xcode first-launch/license not accepted (run: sudo xcodebuild -license accept)"
+          true
+
       # One reproducible bootstrap so a fresh/wiped runner passes instead of failing
       # opaquely: ensure XcodeGen, a Rust toolchain, and an iOS 26 simulator runtime.
       - name: Bootstrap toolchain
