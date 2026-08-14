@@ -64,33 +64,37 @@ public struct ApprovalRequest: Identifiable, Equatable, Sendable {
 // MARK: - REST DTOs
 
 /// Session summary returned by the daemon's REST API (`GET /v1/sessions`).
+/// Mirrors `harnessd`'s `SessionDto` exactly — a mismatch here makes the whole list
+/// fail to decode and the app show "No sessions".
 public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public var title: String
-    public var status: AgentStatus
-    public var updatedAt: Timestamp
+    public var provider: String
+    public var toolPolicy: String
+    public var createdAt: String
+    public var lastSeq: UInt64
+    public var lastActivity: String
 
     enum CodingKeys: String, CodingKey {
-        case id, title, status
-        case updatedAt = "updated_at"
+        case id, title, provider
+        case toolPolicy = "tool_policy"
+        case createdAt = "created_at"
+        case lastSeq = "last_seq"
+        case lastActivity = "last_activity"
     }
 }
 
-/// Body for `POST /v1/sessions`.
+/// Body for `POST /v1/sessions`. All optional — the daemon falls back to `roles.main`
+/// and the default policy. Nil fields are omitted (synthesized `encodeIfPresent`).
 public struct CreateSessionRequest: Codable, Sendable {
-    public var provider: String
-    public var toolPolicy: String
+    public var provider: String?
+    public var preset: String?
     public var title: String?
 
-    public init(provider: String, toolPolicy: String, title: String? = nil) {
+    public init(provider: String? = nil, preset: String? = nil, title: String? = nil) {
         self.provider = provider
-        self.toolPolicy = toolPolicy
+        self.preset = preset
         self.title = title
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case provider, title
-        case toolPolicy = "tool_policy"
     }
 }
 
@@ -200,6 +204,13 @@ public final class DaemonClient: ObservableObject {
         receiveTask = Task { [weak self] in
             await self?.receiveLoop()
         }
+    }
+
+    /// Open the socket if it isn't already, reusing the stored device token. Called on
+    /// launch so a previously-paired app reconnects without re-entering anything.
+    public func ensureConnected() {
+        guard socket == nil else { return }
+        connect(deviceToken: deviceToken)
     }
 
     /// Tear down the socket and receive loop.
