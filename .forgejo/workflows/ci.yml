@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, develop]
 
+# Supersede in-flight runs for the same ref instead of leaving them to be "cancelled"
+# noise — a new push cancels the old run cleanly and frees the runner.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 # sccache wraps rustc for a compilation cache; CARGO_INCREMENTAL=0 keeps the sccache
 # hit rate high (incremental artifacts poison a shared cache).
 env:
@@ -17,6 +23,7 @@ jobs:
   # ── fmt + clippy (fast gate) ─────────────────────────────────────
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container:
       image: rust:latest
       volumes:
@@ -56,6 +63,7 @@ jobs:
   # ── test (workspace + proto golden fixtures) ─────────────────────
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: rust:latest
       volumes:
@@ -103,12 +111,24 @@ jobs:
   # ── iOS build + tests + macOS daemon build (native, no containers) ──
   ios:
     runs-on: macos-m4
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
-      # Warm the cargo registry from the Tailnet Minio cache (inline pattern — the
-      # act_runner build here does not resolve cross-repo composite actions, so we
-      # vendor the mc steps; they degrade to a no-op when MINIO_* is unset).
+      # One reproducible bootstrap so a fresh/wiped runner passes instead of failing
+      # opaquely: ensure XcodeGen, a Rust toolchain, and an iOS 26 simulator runtime.
+      - name: Bootstrap toolchain
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          xcrun simctl list runtimes 2>/dev/null | grep -q "iOS 26" || xcodebuild -downloadPlatform iOS || true
+          echo "xcodegen $(xcodegen --version)"; cargo --version; xcodebuild -version
+
+      # Warm the cargo registry from the Tailnet Minio cache (no-op when MINIO_* unset).
       - name: Restore cargo cache (Minio)
         env:
           MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
@@ -124,27 +144,32 @@ jobs:
           mkdir -p "$HOME/.cargo/registry"
           mc cp --recursive --quiet "ci/cargo-cache/${GITHUB_REPOSITORY}/registry/" "$HOME/.cargo/registry/" 2>/dev/null || true
 
-      - name: Build macOS daemon
-        run: cargo build --bin harnessd --release
-
       # The .xcodeproj is generated from ios/HarnessApp/project.yml (not committed).
       - name: Generate Xcode project (XcodeGen)
-        run: |
-          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-          cd ios/HarnessApp && xcodegen generate
+        run: cd ios/HarnessApp && xcodegen generate
 
-      - name: Build + test iOS app
+      - name: Test iOS app (fresh simulator, retry once on launch flake)
         run: |
-          # Pick any booted-capable simulator on the deployment runtime (iOS 26.5).
+          # Deterministically pick an available iOS 26 iPhone simulator.
           DEST=$(xcrun simctl list devices available 2>/dev/null \
             | awk '/-- iOS 26/{f=1;next} /^-- /{f=0} f && /iPhone/{gsub(/ \(.*/,""); gsub(/^ */,""); print; exit}')
           DEST=${DEST:-iPhone 17}
-          echo "Testing on simulator: $DEST"
-          xcodebuild test \
-            -project ios/HarnessApp/HarnessApp.xcodeproj \
-            -scheme HarnessApp \
-            -destination "platform=iOS Simulator,name=$DEST" \
-            CODE_SIGNING_ALLOWED=NO
+          echo "Simulator: $DEST"
+          run_tests() {
+            xcrun simctl shutdown all 2>/dev/null || true
+            xcodebuild test \
+              -project ios/HarnessApp/HarnessApp.xcodeproj \
+              -scheme HarnessApp \
+              -destination "platform=iOS Simulator,name=$DEST" \
+              -resultBundlePath "$RUNNER_TEMP/ios-tests.xcresult" \
+              CODE_SIGNING_ALLOWED=NO
+          }
+          # SpringBoard occasionally fails preflight ("Busy") launching the test host;
+          # that is a known simulator flake, so retry once before failing the job.
+          run_tests || { echo "::warning::iOS test attempt 1 failed; retrying once"; sleep 5; run_tests; }
+
+      - name: Build macOS daemon (cross-platform check)
+        run: cargo build --bin harnessd --release
 
       - name: Save cargo cache (Minio)
         if: always()

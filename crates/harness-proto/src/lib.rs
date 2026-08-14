@@ -460,7 +460,10 @@ mod pairing_tests {
             code: "12345678".into(),
         };
         let json = serde_json::to_string(&p).unwrap();
-        assert_eq!(json, r#"{"endpoint":"http://100.113.110.34:8787","code":"12345678"}"#);
+        assert_eq!(
+            json,
+            r#"{"endpoint":"http://100.113.110.34:8787","code":"12345678"}"#
+        );
         let back: PairingPayload = serde_json::from_str(&json).unwrap();
         assert_eq!(p, back);
     }
