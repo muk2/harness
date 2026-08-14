@@ -1,5 +1,5 @@
 [package]
-name = "harness-relay"
+name = "harnessd-relay"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Stateless APNs push relay. The only centrally hosted component; carries no content, just wake-ups."
 
 [[bin]]
-name = "harness-relay"
+name = "harnessd-relay"
 path = "src/main.rs"
 
 [dependencies]

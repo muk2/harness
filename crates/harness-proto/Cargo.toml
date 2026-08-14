@@ -1,11 +1,15 @@
 [package]
-name = "harness-proto"
+# Published as harnessd-proto; library stays `harness_proto` (see [lib]).
+name = "harnessd-proto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Shared client<->daemon protocol types for the harness agentic system (serde <-> Swift Codable)."
+
+[lib]
+name = "harness_proto"
 
 [dependencies]
 serde.workspace = true

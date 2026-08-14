@@ -17,11 +17,12 @@ authors = ["Muk"]
 repository = "http://100.113.110.34:3001/Muk/harness"
 
 [workspace.dependencies]
-# Internal. `version` + `registry` are what make these publishable: workspace builds
-# use `path`, but a published crate records the dep as `^0.1.0` from the `harness`
-# registry so downstream `cargo add` resolves it.
-harness-proto = { path = "crates/harness-proto", version = "0.1.0", registry = "harness" }
-harness-core = { path = "crates/harness-core", version = "0.1.0", registry = "harness" }
+# Internal. `version` makes these publishable (workspace builds still use `path`).
+# No `registry` pin: crates.io forbids deps from other registries, and we publish to
+# both, so inter-crate deps resolve from the default registry (crates.io). `harness-core`
+# is published as `harnessd-core` but aliased back to the `harness_core` import.
+harness-proto = { path = "crates/harness-proto", version = "0.1.0", package = "harnessd-proto" }
+harness-core = { path = "crates/harness-core", version = "0.1.0", package = "harnessd-core" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

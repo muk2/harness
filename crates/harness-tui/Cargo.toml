@@ -1,5 +1,5 @@
 [package]
-name = "harness-tui"
+name = "harnessd-tui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Terminal client for harnessd: session list, streaming transcript, approval cards (ratatui)."
 
 [[bin]]
-name = "harness-tui"
+name = "harnessd-tui"
 path = "src/main.rs"
 
 [dependencies]
