@@ -16,6 +16,7 @@ public struct ContentView: View {
     @State private var selection: SessionSummary.ID?
     @State private var showingPairing = false
     @State private var loadError: String?
+    @State private var creating = false
 
     public init() {}
 
@@ -25,7 +26,10 @@ public struct ContentView: View {
         } detail: {
             detail
         }
-        .task { await refresh() }
+        .task {
+            client.ensureConnected()   // reconnect a previously-paired app on launch
+            await refresh()
+        }
         .sheet(isPresented: $showingPairing) {
             PairingView()
                 .environmentObject(client)
@@ -38,7 +42,7 @@ public struct ContentView: View {
         List(sessions, selection: $selection) { session in
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.title).font(.headline)
-                Text(session.status.rawValue)
+                Text(session.provider)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -54,13 +58,19 @@ public struct ContentView: View {
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { showingPairing = true } label: {
-                    Label("Pair", systemImage: "qrcode.viewfinder")
+                Button { Task { await newSession() } } label: {
+                    Label("New session", systemImage: "square.and.pencil")
                 }
+                .disabled(creating)
             }
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await refresh() } } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button { showingPairing = true } label: {
+                    Label("Pair", systemImage: "qrcode.viewfinder")
                 }
             }
         }
@@ -86,6 +96,20 @@ public struct ContentView: View {
         do {
             sessions = try await client.listSessions()
             loadError = nil
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    /// Create a session on the daemon (default provider = `roles.main`) and open it.
+    private func newSession() async {
+        creating = true
+        defer { creating = false }
+        do {
+            client.ensureConnected()
+            let created = try await client.createSession(CreateSessionRequest(title: "New session"))
+            await refresh()
+            selection = created.id
         } catch {
             loadError = error.localizedDescription
         }
