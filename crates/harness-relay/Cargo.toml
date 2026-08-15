@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Stateless APNs push relay. The only centrally hosted component; carries no content, just wake-ups."
 
 [[bin]]
-name = "harnessd-relay"
+name = "harness-relay"
 path = "src/main.rs"
 
 [dependencies]

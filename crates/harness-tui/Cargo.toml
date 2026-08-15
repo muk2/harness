@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Terminal client for harnessd: session list, streaming transcript, approval cards (ratatui)."
 
 [[bin]]
-name = "harnessd-tui"
+name = "harness-tui"
 path = "src/main.rs"
 
 [dependencies]
