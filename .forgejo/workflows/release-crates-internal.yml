@@ -53,14 +53,16 @@ jobs:
         run: |
           publish() {
             echo "::group::publish $1"
-            if cargo publish -p "$1" --registry harness --no-verify --allow-dirty 2>&1 | tee /tmp/pub.log; then
+            cargo publish -p "$1" --registry harness --no-verify --allow-dirty 2>&1 | tee /tmp/pub.log
+            rc=${PIPESTATUS[0]}   # cargo's real exit code, not tee's
+            echo "::endgroup::"
+            if [ "$rc" -eq 0 ]; then
               echo "$1 published"
-            elif grep -qiE "already (exists|uploaded)|is already" /tmp/pub.log; then
+            elif grep -qiE "already (exists|uploaded)|is already|crate version .* is already uploaded" /tmp/pub.log; then
               echo "$1 already published — skipping"
             else
-              echo "::error::publish $1 failed"; exit 1
+              echo "::error::publish $1 failed (cargo exit $rc) — see the log above"; exit 1
             fi
-            echo "::endgroup::"
             sleep 5
           }
           publish harnessd-proto
