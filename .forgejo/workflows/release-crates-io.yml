@@ -57,14 +57,21 @@ jobs:
           VER=$(sed -n '/\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
           # crates.io requires a dependency to be live before a crate that needs it can
           # publish; poll the index until the just-published version appears.
+          # Wait for cargo-visibility: the crates.io *sparse index* (what cargo resolves
+          # against) lags the API by ~1-2 min, so poll the index, not /api/v1/crates.
           wait_for() {
+            n="$1"
+            case ${#n} in
+              1) p="1/$n";; 2) p="2/$n";; 3) p="3/${n:0:1}/$n";;
+              *) p="${n:0:2}/${n:2:2}/$n";;
+            esac
             for i in $(seq 1 30); do
-              if curl -s -A "$UA" "https://crates.io/api/v1/crates/$1/$VER" | grep -q "\"num\":\"$VER\""; then
-                echo "$1 $VER is live"; return 0
+              if curl -s -A "$UA" "https://index.crates.io/$p" | grep -q "\"vers\":\"$VER\""; then
+                echo "$1 $VER visible in sparse index"; return 0
               fi
-              echo "waiting for $1 $VER on crates.io ($i)…"; sleep 10
+              echo "waiting for $1 $VER in the crates.io sparse index ($i)…"; sleep 10
             done
-            echo "::error::$1 $VER did not appear on crates.io in time"; return 1
+            echo "::error::$1 $VER not in the sparse index in time"; return 1
           }
           publish() {
             echo "::group::publish $1"
