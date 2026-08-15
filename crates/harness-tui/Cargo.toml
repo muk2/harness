@@ -1,5 +1,5 @@
 [package]
-name = "harness-tui"
+name = "harnessd-tui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

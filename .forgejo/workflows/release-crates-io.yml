@@ -1,0 +1,85 @@
+name: publish crates (crates.io)
+
+# Publishes the workspace crates to the PUBLIC crates.io registry when a v* tag is
+# pushed (the curated public release; the internal registry gets every dev merge).
+# Inert until CRATES_IO_TOKEN is set.
+#
+# Required secret: CRATES_IO_TOKEN — a crates.io API token (crates.io → Account
+# Settings → API Tokens). Names are permanent + public; harness-core is published as
+# harnessd-core (harness-core was taken).
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: publish-cratesio-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: rust:latest
+      volumes:
+        - cargo-cache:/usr/local/cargo/registry
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+    steps:
+      - name: Install Node.js (required by Forgejo actions)
+        run: apt-get update && apt-get install -y nodejs curl && rm -rf /var/lib/apt/lists/*
+
+      - uses: actions/checkout@v4
+
+      - name: Preflight — require the crates.io token
+        id: pre
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice::CRATES_IO_TOKEN not set — skipping crates.io publish."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify tag matches workspace version
+        if: steps.pre.outputs.ready == 'true'
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          WS=$(sed -n '/\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          echo "tag=$TAG  workspace=$WS"
+          [ "$TAG" = "$WS" ] || { echo "::error::tag v$TAG != workspace version $WS"; exit 1; }
+
+      - name: Publish to crates.io (dependency order, wait for index)
+        if: steps.pre.outputs.ready == 'true'
+        run: |
+          UA="harnessd-release (mukundchanchlani@gmail.com)"
+          VER=$(sed -n '/\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          # crates.io requires a dependency to be live before a crate that needs it can
+          # publish; poll the index until the just-published version appears.
+          wait_for() {
+            for i in $(seq 1 30); do
+              if curl -s -A "$UA" "https://crates.io/api/v1/crates/$1/$VER" | grep -q "\"num\":\"$VER\""; then
+                echo "$1 $VER is live"; return 0
+              fi
+              echo "waiting for $1 $VER on crates.io ($i)…"; sleep 10
+            done
+            echo "::error::$1 $VER did not appear on crates.io in time"; return 1
+          }
+          publish() {
+            echo "::group::publish $1"
+            if cargo publish -p "$1" --no-verify 2>&1 | tee /tmp/pub.log; then
+              echo "$1 published"
+            elif grep -qiE "already (exists|uploaded)|is already" /tmp/pub.log; then
+              echo "$1 already on crates.io — skipping"
+            else
+              echo "::error::publish $1 failed"; exit 1
+            fi
+            echo "::endgroup::"
+          }
+          # Libraries first (dependents need them indexed), then the binaries.
+          publish harnessd-proto; wait_for harnessd-proto
+          publish harnessd-core;  wait_for harnessd-core
+          publish harnessd
+          publish harnessd-tui
+          publish harnessd-relay

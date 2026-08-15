@@ -1,11 +1,17 @@
 [package]
-name = "harness-core"
+# Published as harnessd-core (harness-core is taken on crates.io). The library is still `harness_core`
+# via [lib] name, and dependents alias it back with `package = ...`, so `use harness_core`
+# is unchanged across the workspace.
+name = "harnessd-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Core runtime for harnessd: provider layer, session store (SQLite event log), and the agent loop."
+
+[lib]
+name = "harness_core"
 
 [dependencies]
 harness-proto.workspace = true

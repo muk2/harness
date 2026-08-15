@@ -663,14 +663,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-core"
+name = "harnessd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "directories",
+ "futures",
+ "harnessd-core",
+ "harnessd-proto",
+ "qrcode",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "harnessd-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "directories",
  "futures",
- "harness-proto",
+ "harnessd-proto",
  "reqwest",
  "rusqlite",
  "serde",
@@ -685,7 +710,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-proto"
+name = "harnessd-proto"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -694,7 +719,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-relay"
+name = "harnessd-relay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -708,45 +733,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-tui"
+name = "harnessd-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "crossterm",
  "futures",
- "harness-proto",
+ "harnessd-proto",
  "ratatui",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.23.1",
-]
-
-[[package]]
-name = "harnessd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "directories",
- "futures",
- "harness-core",
- "harness-proto",
- "qrcode",
- "rand 0.8.7",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 1.0.69",
- "time",
- "tokio",
- "tokio-stream",
- "tower-http 0.5.2",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
