@@ -97,7 +97,7 @@ jobs:
       - name: protocol fixture contract test
         env:
           RUSTC_WRAPPER: sccache
-        run: cargo test -p harness-proto --test fixtures
+        run: cargo test -p harnessd-proto --test fixtures
 
       - name: end-to-end smoke (daemon + TUI script mode)
         env:
