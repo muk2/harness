@@ -137,9 +137,10 @@ The **workspace version drives everything**. To ship version `X.Y.Z`:
 
 # 2. PR → merge to develop
 #    → release-crates-internal.yml publishes all 5 crates to the Forgejo registry @ X.Y.Z
+#    → promote.yml auto-opens a "develop → main" PR (or reuses the open one)
 
-# 3. Promote to main (main = the released state)
-git checkout main && git merge --ff-only develop && git push origin main
+# 3. Merge the auto-opened "develop → main" PR (main = the released state)
+#    (just click Merge in the UI — no local git needed)
 
 # 4. Tag → crates.io + binaries
 git tag vX.Y.Z && git push origin vX.Y.Z
