@@ -1,0 +1,52 @@
+name: promote develop → main
+
+# On every merge to develop, open (or reuse) a PR from develop → main, so releasing is:
+#   merge PR → develop   →   merge the auto-opened PR → main   →   push a v* / ios-v* tag
+# The PR tracks develop automatically, so it's created once and stays current.
+
+on:
+  push:
+    branches: [develop]
+
+concurrency:
+  group: promote-main
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    container:
+      image: node:20-bookworm-slim
+    steps:
+      - name: Open or reuse the develop → main PR
+        env:
+          # Forgejo's automatic Actions token. If your instance restricts it and this
+          # step 403s, add a PAT secret with pull-request write and use it here instead.
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          apt-get update && apt-get install -y curl jq >/dev/null 2>&1
+          API="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
+
+          existing=$(curl -s -H "Authorization: token $TOKEN" "$API/pulls?state=open&base=main" \
+            | jq -r '[.[] | select(.head.ref=="develop")][0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "develop → main PR #$existing already open — it tracks develop automatically."
+            exit 0
+          fi
+
+          body='Auto-opened when develop advanced. Merge to promote develop to main, then tag: `vX.Y.Z` → crates.io + binaries, `ios-vX.Y.Z` → TestFlight. See docs/DISTRIBUTION.md.'
+          resp=$(curl -s -X POST -H "Authorization: token $TOKEN" -H "Content-Type: application/json" "$API/pulls" \
+            -d "$(jq -n --arg b "$body" '{title:"Release: promote develop → main", head:"develop", base:"main", body:$b}')")
+          num=$(echo "$resp" | jq -r '.number // empty')
+          if [ -n "$num" ]; then
+            echo "opened develop → main PR #$num"
+          else
+            # Nothing to promote (main == develop) or a permissions issue — never fail the build.
+            echo "no PR opened: $(echo "$resp" | jq -r '.message // .' 2>/dev/null || echo "$resp")"
+          fi
+          exit 0
