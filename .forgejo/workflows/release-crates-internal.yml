@@ -1,8 +1,12 @@
 name: publish crates (internal)
 
 # Publishes the workspace crates to the self-hosted Forgejo Cargo registry on every
-# merge to develop. Idempotent: re-publishing an existing version is a no-op, so a new
-# version only lands when you bump the workspace [package] version.
+# merge to develop. Idempotent: an existing version is skipped, so a new version only
+# lands when you bump the workspace [package] version.
+#
+# Why not `cargo publish`? Forgejo's cargo index advertises `auth-required: false`,
+# which makes cargo skip sending the token on publish (→ 401). scripts/publish-internal.py
+# does exactly what cargo does (package + PUT the framed body) but attaches the token.
 # Inert until CARGO_REGISTRIES_HARNESS_TOKEN is set.
 
 on:
@@ -24,8 +28,8 @@ jobs:
     env:
       CARGO_REGISTRIES_HARNESS_TOKEN: ${{ secrets.CARGO_REGISTRIES_HARNESS_TOKEN }}
     steps:
-      - name: Install Node.js (required by Forgejo actions)
-        run: apt-get update && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*
+      - name: Install Node.js + Python
+        run: apt-get update && apt-get install -y nodejs python3 && rm -rf /var/lib/apt/lists/*
 
       - uses: actions/checkout@v4
 
@@ -39,34 +43,15 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Make the internal crates self-contained
+      - name: Pin internal deps to the harness registry (self-contained)
         if: steps.pre.outputs.ready == 'true'
         run: |
-          # crates.io forbids deps from other registries, so the committed manifests use
-          # the default registry. For the *internal* registry we pin the inter-crate deps
-          # to `harness` so a Forgejo crate resolves its deps from Forgejo, not crates.io.
+          # `cargo package` must resolve the internal deps from Forgejo (where they live),
+          # not crates.io. The committed manifests omit the pin so crates.io accepts them;
+          # inject it here for the packaging step.
           sed -i 's#\(harness-proto = { path = "crates/harness-proto", version = "0.1.0"\)#\1, registry = "harness"#' Cargo.toml
           sed -i 's#\(harness-core = { path = "crates/harness-core", version = "0.1.0"\)#\1, registry = "harness"#' Cargo.toml
 
-      - name: Publish to the Forgejo registry (dependency order, idempotent)
+      - name: Publish to the Forgejo registry
         if: steps.pre.outputs.ready == 'true'
-        run: |
-          publish() {
-            echo "::group::publish $1"
-            cargo publish -p "$1" --registry harness --no-verify --allow-dirty 2>&1 | tee /tmp/pub.log
-            rc=${PIPESTATUS[0]}   # cargo's real exit code, not tee's
-            echo "::endgroup::"
-            if [ "$rc" -eq 0 ]; then
-              echo "$1 published"
-            elif grep -qiE "already (exists|uploaded)|is already|crate version .* is already uploaded" /tmp/pub.log; then
-              echo "$1 already published — skipping"
-            else
-              echo "::error::publish $1 failed (cargo exit $rc) — see the log above"; exit 1
-            fi
-            sleep 5
-          }
-          publish harnessd-proto
-          publish harnessd-core
-          publish harnessd
-          publish harnessd-tui
-          publish harnessd-relay
+        run: python3 scripts/publish-internal.py
