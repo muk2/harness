@@ -126,9 +126,49 @@ internal testers / install via the TestFlight app.
   Xcode can't run in a container). It needs `xcodegen` + Rust + an iOS 26.5 simulator
   installed on the host.
 
-## Versioning
+## Release runbook — do this every time
 
-Conventional Commits drive change history; **tags** drive releases. Keep the workspace
-`version` and the `v*` tag in sync (a mismatch should fail `release-crates.yml`, per #40).
-The iOS `MARKETING_VERSION` is bumped in `project.yml`; the build number is generated per
-run, so re-running a tag is always accepted by TestFlight.
+The **workspace version drives everything**. To ship version `X.Y.Z`:
+
+```bash
+# 1. Bump the version (one place — all crates inherit it)
+#    root Cargo.toml  →  [workspace.package]  version = "X.Y.Z"
+#    (iOS too, if releasing the app: ios/HarnessApp/project.yml  MARKETING_VERSION)
+
+# 2. PR → merge to develop
+#    → release-crates-internal.yml publishes all 5 crates to the Forgejo registry @ X.Y.Z
+
+# 3. Promote to main (main = the released state)
+git checkout main && git merge --ff-only develop && git push origin main
+
+# 4. Tag → crates.io + binaries
+git tag vX.Y.Z && git push origin vX.Y.Z
+#    → release-crates-io.yml   publishes the 5 crates to crates.io @ X.Y.Z
+#    → release.yml             attaches Linux + macOS binaries to the release
+
+# 5. (iOS) Tag → TestFlight
+git tag ios-vX.Y.Z && git push origin ios-vX.Y.Z
+#    → release-ios.yml uploads a build to TestFlight
+```
+
+Rules that keep it consistent:
+
+- **The `v*` tag must equal the workspace `version`** — `release-crates-io.yml` checks this
+  and fails loudly on a mismatch. So bump-then-tag, never tag a stale version.
+- **Internal registry is idempotent** — re-merging the same version is a no-op; a new
+  version only lands when you bump. Publish order (`proto → core → daemon/tui/relay`) and
+  index waits are handled for you (both registries).
+- **crates.io is permanent** — versions can only be *yanked*, never deleted. All 5 crates
+  publish at the *same* version, so never partially bump.
+- **iOS build number** is generated per run (`date +%s`), so re-running an `ios-v*` tag is
+  always accepted by TestFlight; only `MARKETING_VERSION` is human-set.
+
+### Consuming a release
+- Binaries: `cargo install harnessd` (or `harnessd-tui`). From the private registry add
+  `--registry harness`.
+- Library: `cargo add harnessd-core` (pulls `harnessd-proto` transitively).
+
+### Secrets that gate publishing (already set)
+`CARGO_REGISTRIES_HARNESS_TOKEN` (Forgejo, internal) · `CRATES_IO_TOKEN` (crates.io) ·
+the four `APP_STORE_CONNECT_*` / `APPLE_TEAM_ID` (TestFlight). Any missing → that workflow
+logs a notice and exits 0 (never blocks).
