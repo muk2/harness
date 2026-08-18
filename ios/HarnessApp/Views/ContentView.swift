@@ -57,6 +57,15 @@ public struct ContentView: View {
             }
         }
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                HStack(spacing: 5) {
+                    Circle().fill(stateColor).frame(width: 8, height: 8)
+                    Text(client.state.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("Connection: \(client.state.label)")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await newSession() } } label: {
                     Label("New session", systemImage: "square.and.pencil")
@@ -87,6 +96,15 @@ public struct ContentView: View {
         } else {
             ContentUnavailableView("Select a session",
                                    systemImage: "sidebar.left")
+        }
+    }
+
+    private var stateColor: Color {
+        switch client.state {
+        case .connected: return .green
+        case .connecting, .reconnecting: return .yellow
+        case .disconnected: return .gray
+        case .failed: return .red
         }
     }
 
