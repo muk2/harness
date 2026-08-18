@@ -24,6 +24,9 @@ public struct TranscriptView: View {
     public var body: some View {
         VStack(spacing: 0) {
             transcriptScroll
+            if client.agentStatus == .running {
+                workingIndicator
+            }
             Divider()
             composer
         }
@@ -94,12 +97,25 @@ public struct TranscriptView: View {
                         align: HorizontalAlignment) -> some View {
         VStack(alignment: align, spacing: 4) {
             Text(role).font(.caption).foregroundStyle(.secondary)
-            Text(text)
-                .textSelection(.enabled)
+            MessageContent(text: text)
                 .padding(10)
                 .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         }
         .frame(maxWidth: .infinity, alignment: align == .trailing ? .trailing : .leading)
+    }
+
+    /// A subtle "the agent is working" strip shown while a turn is running.
+    private var workingIndicator: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Working…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+        .transition(.opacity)
     }
 
     // MARK: Composer
