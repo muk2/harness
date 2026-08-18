@@ -231,9 +231,22 @@ pub enum Event {
         note: Option<String>,
     },
 
-    /// A tool call started executing.
+    /// A tool call started executing. The optional fields carry structured context so
+    /// clients can render *what* ran and *where* — populated for delegated-CLI activity
+    /// (`tool` = "Bash"/"Edit"/…, `summary` = the command or target, `cwd`, `path`).
+    /// Omitted on the native gated path (which renders from the earlier `tool.requested`).
     #[serde(rename = "tool.started")]
-    ToolStarted { call_id: String },
+    ToolStarted {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
 
     /// Streaming tool output chunk.
     #[serde(rename = "tool.output")]

@@ -179,6 +179,21 @@ pub enum ProviderEvent {
     ToolCallStart { id: String, name: String },
     ToolCallArgsDelta { id: String, delta: String },
     ToolCallEnd { id: String },
+    /// A tool the provider ran *itself* (delegated CLI) began — informational only, it
+    /// does not enter the approval/execution loop (the CLI already ran it).
+    ToolActivityStart {
+        id: String,
+        tool: String,
+        summary: String,
+        cwd: Option<String>,
+        path: Option<String>,
+    },
+    /// The provider-run tool finished, carrying its captured output.
+    ToolActivityEnd {
+        id: String,
+        output: String,
+        ok: bool,
+    },
     Usage(TokenUsage),
     Stop(StopReason),
 }

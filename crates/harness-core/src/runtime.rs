@@ -589,6 +589,49 @@ impl Runtime {
                         }
                     }
                     ProviderEvent::ToolCallEnd { .. } => {}
+                    // Delegated CLI already ran the tool — surface it as informational
+                    // tool.started/finished (no approval, no execution here).
+                    ProviderEvent::ToolActivityStart {
+                        id,
+                        tool,
+                        summary,
+                        cwd,
+                        path,
+                    } => {
+                        self.emit(
+                            session,
+                            Event::ToolStarted {
+                                call_id: id,
+                                tool: Some(tool),
+                                summary: Some(summary),
+                                cwd,
+                                path,
+                            },
+                        )?;
+                    }
+                    ProviderEvent::ToolActivityEnd { id, output, ok } => {
+                        if !output.is_empty() {
+                            self.emit(
+                                session,
+                                Event::ToolOutput {
+                                    call_id: id.clone(),
+                                    chunk: output,
+                                },
+                            )?;
+                        }
+                        self.emit(
+                            session,
+                            Event::ToolFinished {
+                                call_id: id,
+                                status: if ok {
+                                    harness_proto::ToolStatus::Ok
+                                } else {
+                                    harness_proto::ToolStatus::Failed
+                                },
+                                link: None,
+                            },
+                        )?;
+                    }
                     ProviderEvent::Usage(usage) => {
                         self.emit(session, Event::UsageUpdated { usage })?;
                     }
@@ -741,6 +784,10 @@ impl Runtime {
             session,
             Event::ToolStarted {
                 call_id: call.id.clone(),
+                tool: None,
+                summary: None,
+                cwd: None,
+                path: None,
             },
         )?;
         let outcome = self.inner.tools.call(&call.name, &args).await?;
