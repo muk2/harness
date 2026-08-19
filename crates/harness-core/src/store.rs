@@ -136,6 +136,25 @@ impl Store {
         )
     }
 
+    /// Rename a session's title. Returns `true` if the session existed.
+    pub fn rename_session(&self, id: &str, title: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE sessions SET title = ?1 WHERE id = ?2",
+            rusqlite::params![title, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Delete a session and its entire event log. Returns `true` if it existed.
+    /// (Events are removed explicitly so this holds regardless of the FK pragma.)
+    pub fn delete_session(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM events WHERE session = ?1", rusqlite::params![id])?;
+        let n = conn.execute("DELETE FROM sessions WHERE id = ?1", rusqlite::params![id])?;
+        Ok(n > 0)
+    }
+
     /// Append an event to a session's log, assigning the next `seq` and a timestamp.
     /// Returns the full envelope so the caller can broadcast it to live subscribers.
     pub fn append_event(&self, session: &str, event: Event) -> Result<EventEnvelope> {

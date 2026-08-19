@@ -124,6 +124,44 @@ pub async fn create_session(
 }
 
 #[derive(Deserialize)]
+pub struct RenameSessionBody {
+    title: String,
+}
+
+/// `PATCH /v1/sessions/:id` — rename a session; returns the updated summary.
+pub async fn rename_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameSessionBody>,
+) -> Result<Json<SessionDto>, ApiError> {
+    if !st.runtime.store().rename_session(&id, &body.title)? {
+        return Err(harness_core::CoreError::Config("session not found".into()).into());
+    }
+    let dto = st
+        .runtime
+        .store()
+        .list_sessions()?
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(SessionDto::from)
+        .ok_or_else(|| harness_core::CoreError::Config("session not found".into()))?;
+    Ok(Json(dto))
+}
+
+/// `DELETE /v1/sessions/:id` — delete a session and its event log.
+pub async fn delete_session(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let existed = st.runtime.store().delete_session(&id)?;
+    Ok(if existed {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    })
+}
+
+#[derive(Deserialize)]
 pub struct EventsQuery {
     #[serde(default)]
     from_seq: u64,
