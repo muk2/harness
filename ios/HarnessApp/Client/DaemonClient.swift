@@ -234,6 +234,19 @@ public final class DaemonClient: ObservableObject {
         connect(deviceToken: deviceToken)
     }
 
+    /// Open a session for live streaming: **reset** the transcript to just this session's
+    /// events, then (re)subscribe from the start. Without the reset, re-entering a chat
+    /// re-replayed the log on top of the old lines, producing duplicate `TranscriptLine`
+    /// ids — which breaks SwiftUI's `ForEach` diffing so *live* appends stop rendering
+    /// until the whole view rebuilds. Call this from the transcript view's `onAppear`.
+    public func openSession(_ session: String) {
+        transcript = []
+        pendingApprovals = []
+        lastAppliedSeq = 0
+        ensureConnected()
+        send(.subscribe(session: session, fromSeq: 0))
+    }
+
     /// Tear down the socket and receive loop. Marks the close as intentional so the
     /// receive loop does not schedule a reconnect.
     public func disconnect() {

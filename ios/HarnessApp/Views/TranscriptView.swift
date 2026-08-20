@@ -31,8 +31,9 @@ public struct TranscriptView: View {
             composer
         }
         .onAppear {
-            // Replay the full log and tail live.
-            client.send(.subscribe(session: sessionID, fromSeq: 0))
+            // Reset to this session's transcript, then replay + tail live. (Resetting
+            // avoids duplicate ids across re-entries that would stall live rendering.)
+            client.openSession(sessionID)
         }
         .onDisappear {
             client.send(.unsubscribe(session: sessionID))
