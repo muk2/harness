@@ -1,7 +1,7 @@
 //! Shared server state and the axum router assembly.
 
 use crate::{rest, ws};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 use harness_core::Runtime;
 use std::time::Instant;
@@ -63,6 +63,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/sessions",
             get(rest::list_sessions).post(rest::create_session),
+        )
+        .route(
+            "/v1/sessions/:id",
+            patch(rest::rename_session).delete(rest::delete_session),
         )
         .route("/v1/sessions/:id/events", get(rest::session_events))
         // Providers: list (with credential status) + add/update + set-key (§3, TUI setup).

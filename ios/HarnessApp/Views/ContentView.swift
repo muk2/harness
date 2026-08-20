@@ -3,8 +3,8 @@
 //  HarnessApp
 //
 //  The root two-column layout: a sidebar of sessions and a detail pane showing the
-//  selected session's transcript. UI skeleton — the wiring to ``DaemonClient`` is
-//  real, but presentation is intentionally minimal.
+//  selected session's transcript. Sessions can be created, renamed, deleted, and the
+//  list refreshes (pull-to-refresh, button, and after every mutation) with feedback.
 //
 
 import SwiftUI
@@ -17,6 +17,9 @@ public struct ContentView: View {
     @State private var showingPairing = false
     @State private var loadError: String?
     @State private var creating = false
+    @State private var refreshing = false
+    @State private var renaming: SessionSummary?
+    @State private var renameText = ""
 
     public init() {}
 
@@ -31,58 +34,80 @@ public struct ContentView: View {
             await refresh()
         }
         .sheet(isPresented: $showingPairing) {
-            PairingView()
-                .environmentObject(client)
+            PairingView().environmentObject(client)
+        }
+        .alert("Rename session", isPresented: renamingBinding) {
+            TextField("Title", text: $renameText)
+            Button("Cancel", role: .cancel) { renaming = nil }
+            Button("Save") { Task { await commitRename() } }
         }
     }
 
     // MARK: Sidebar
 
     private var sidebar: some View {
-        List(sessions, selection: $selection) { session in
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.title).font(.headline)
-                Text(session.provider)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        List(selection: $selection) {
+            ForEach(sessions) { session in
+                row(session)
+                    .tag(session.id)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            Task { await deleteSession(session) }
+                        } label: { Label("Delete", systemImage: "trash") }
+                        Button { startRename(session) } label: {
+                            Label("Rename", systemImage: "pencil")
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        Button { startRename(session) } label: { Label("Rename", systemImage: "pencil") }
+                        Button(role: .destructive) { Task { await deleteSession(session) } } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
             }
-            .tag(session.id)
         }
+        .refreshable { await refresh() }
         .navigationTitle("Sessions")
         .overlay {
             if sessions.isEmpty {
                 ContentUnavailableView("No sessions",
                                        systemImage: "bubble.left.and.bubble.right",
-                                       description: Text(loadError ?? "Create one to get started."))
+                                       description: Text(loadError ?? "Tap ＋ to start one."))
             }
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 HStack(spacing: 5) {
                     Circle().fill(stateColor).frame(width: 8, height: 8)
-                    Text(client.state.label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(client.state.label).font(.caption).foregroundStyle(.secondary)
                 }
                 .accessibilityLabel("Connection: \(client.state.label)")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await newSession() } } label: {
-                    Label("New session", systemImage: "square.and.pencil")
+                    if creating { ProgressView() } else { Label("New session", systemImage: "square.and.pencil") }
                 }
                 .disabled(creating)
             }
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await refresh() } } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    if refreshing { ProgressView() } else { Label("Refresh", systemImage: "arrow.clockwise") }
                 }
+                .disabled(refreshing)
             }
             ToolbarItem(placement: .primaryAction) {
-                Button { showingPairing = true } label: {
-                    Label("Pair", systemImage: "qrcode.viewfinder")
-                }
+                Button { showingPairing = true } label: { Label("Pair", systemImage: "qrcode.viewfinder") }
             }
         }
+    }
+
+    private func row(_ session: SessionSummary) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(session.title).font(.headline)
+            Text(session.provider).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: Detail
@@ -94,8 +119,7 @@ public struct ContentView: View {
                 .environmentObject(client)
                 .navigationTitle(session.title)
         } else {
-            ContentUnavailableView("Select a session",
-                                   systemImage: "sidebar.left")
+            ContentUnavailableView("Select a session", systemImage: "sidebar.left")
         }
     }
 
@@ -108,26 +132,61 @@ public struct ContentView: View {
         }
     }
 
+    private var renamingBinding: Binding<Bool> {
+        Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+    }
+
     // MARK: Data
 
     private func refresh() async {
+        refreshing = true
+        defer { refreshing = false }
         do {
-            sessions = try await client.listSessions()
+            let latest = try await client.listSessions()
+            withAnimation { sessions = latest }
             loadError = nil
         } catch {
             loadError = error.localizedDescription
         }
     }
 
-    /// Create a session on the daemon (default provider = `roles.main`) and open it.
+    /// Create a session (default provider = `roles.main`), refresh, and open it.
     private func newSession() async {
         creating = true
         defer { creating = false }
         do {
             client.ensureConnected()
-            let created = try await client.createSession(CreateSessionRequest(title: "New session"))
+            let id = try await client.createSession(CreateSessionRequest(title: "New session"))
             await refresh()
-            selection = created.id
+            withAnimation { selection = id }
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func startRename(_ session: SessionSummary) {
+        renameText = session.title
+        renaming = session
+    }
+
+    private func commitRename() async {
+        guard let session = renaming else { return }
+        let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        renaming = nil
+        guard !title.isEmpty, title != session.title else { return }
+        do {
+            try await client.renameSession(session.id, title: title)
+            await refresh()
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func deleteSession(_ session: SessionSummary) async {
+        do {
+            try await client.deleteSession(session.id)
+            if selection == session.id { selection = nil }
+            await refresh()
         } catch {
             loadError = error.localizedDescription
         }

@@ -234,6 +234,19 @@ public final class DaemonClient: ObservableObject {
         connect(deviceToken: deviceToken)
     }
 
+    /// Open a session for live streaming: **reset** the transcript to just this session's
+    /// events, then (re)subscribe from the start. Without the reset, re-entering a chat
+    /// re-replayed the log on top of the old lines, producing duplicate `TranscriptLine`
+    /// ids — which breaks SwiftUI's `ForEach` diffing so *live* appends stop rendering
+    /// until the whole view rebuilds. Call this from the transcript view's `onAppear`.
+    public func openSession(_ session: String) {
+        transcript = []
+        pendingApprovals = []
+        lastAppliedSeq = 0
+        ensureConnected()
+        send(.subscribe(session: session, fromSeq: 0))
+    }
+
     /// Tear down the socket and receive loop. Marks the close as intentional so the
     /// receive loop does not schedule a reconnect.
     public func disconnect() {
@@ -444,7 +457,10 @@ public final class DaemonClient: ObservableObject {
     }
 
     /// `POST /v1/sessions` — create a new session.
-    public func createSession(_ body: CreateSessionRequest) async throws -> SessionSummary {
+    /// `POST /v1/sessions` — create a session. The daemon returns `{"id": …}`, so this
+    /// returns the new session id (callers refresh the list to get the full summary).
+    @discardableResult
+    public func createSession(_ body: CreateSessionRequest) async throws -> String {
         let url = baseURL.appendingPathComponent("v1/sessions")
         var request = authorized(URLRequest(url: url))
         request.httpMethod = "POST"
@@ -452,7 +468,28 @@ public final class DaemonClient: ObservableObject {
         request.httpBody = try encoder.encode(body)
         let (data, response) = try await session.data(for: request)
         try Self.validate(response)
-        return try decoder.decode(SessionSummary.self, from: data)
+        guard let id = (try? decoder.decode([String: String].self, from: data))?["id"] else {
+            throw URLError(.cannotParseResponse)
+        }
+        return id
+    }
+
+    /// `PATCH /v1/sessions/:id` — rename a session.
+    public func renameSession(_ id: String, title: String) async throws {
+        var request = authorized(URLRequest(url: baseURL.appendingPathComponent("v1/sessions/\(id)")))
+        request.httpMethod = "PATCH"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["title": title])
+        let (_, response) = try await session.data(for: request)
+        try Self.validate(response)
+    }
+
+    /// `DELETE /v1/sessions/:id` — delete a session and its history.
+    public func deleteSession(_ id: String) async throws {
+        var request = authorized(URLRequest(url: baseURL.appendingPathComponent("v1/sessions/\(id)")))
+        request.httpMethod = "DELETE"
+        let (_, response) = try await session.data(for: request)
+        try Self.validate(response)
     }
 
     // MARK: - Pairing
