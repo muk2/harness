@@ -176,9 +176,17 @@ pub enum StopReason {
 pub enum ProviderEvent {
     TextDelta(String),
     ThinkingDelta(String),
-    ToolCallStart { id: String, name: String },
-    ToolCallArgsDelta { id: String, delta: String },
-    ToolCallEnd { id: String },
+    ToolCallStart {
+        id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        id: String,
+        delta: String,
+    },
+    ToolCallEnd {
+        id: String,
+    },
     /// A tool the provider ran *itself* (delegated CLI) began — informational only, it
     /// does not enter the approval/execution loop (the CLI already ran it).
     ToolActivityStart {

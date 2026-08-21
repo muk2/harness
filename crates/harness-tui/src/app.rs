@@ -459,10 +459,7 @@ impl App {
                     (Some(t), None) => t.to_string(),
                     _ => "running…".to_string(),
                 };
-                let loc = path
-                    .or(cwd)
-                    .map(|l| format!("  · {l}"))
-                    .unwrap_or_default();
+                let loc = path.or(cwd).map(|l| format!("  · {l}")).unwrap_or_default();
                 self.transcript.push(Line::Tool {
                     summary: format!("{label}{loc}"),
                     status: "running".into(),

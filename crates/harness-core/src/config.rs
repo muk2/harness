@@ -83,6 +83,13 @@ pub struct ServerConfig {
     /// false: trust the loopback/Tailscale boundary until pairing is set up.
     #[serde(default)]
     pub require_pairing: bool,
+    /// When true, every session starts in auto-approve ("loop") mode: `approve`-class
+    /// tool calls run without prompting and delegated CLIs get autonomy. The allowlist
+    /// floor is unchanged — `forbid` tools are still denied. Default false. This is the
+    /// unattended/headless switch for a daemon you fully trust (e.g. delegating to a
+    /// logged-in `claude` CLI); per-session `set_auto_approve` still layers on top.
+    #[serde(default)]
+    pub auto_approve: bool,
 }
 
 fn default_bind() -> String {
@@ -98,6 +105,7 @@ impl Default for ServerConfig {
             bind: default_bind(),
             db_path: default_db_path(),
             require_pairing: false,
+            auto_approve: false,
         }
     }
 }

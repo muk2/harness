@@ -556,7 +556,7 @@ impl Runtime {
                 .with_tools(catalog.clone());
             req.system = Some(BASE_SYSTEM_PROMPT.to_string());
             // Auto-approve ("loop") also grants delegated CLIs autonomy to run their tools.
-            req.autonomous = self.inner.auto_approve.lock().unwrap().contains(session);
+            req.autonomous = self.auto_approve_enabled(session);
 
             let mut stream = provider.complete(req).await?;
             let mut assistant_text = String::new();
@@ -756,7 +756,7 @@ impl Runtime {
             ApprovalClass::Notify => Decision::Approved,
             ApprovalClass::Approve => {
                 // Auto-approve ("loop") mode runs approve-class calls without prompting.
-                if self.inner.auto_approve.lock().unwrap().contains(session) {
+                if self.auto_approve_enabled(session) {
                     self.emit(
                         session,
                         Event::ToolApproved {
@@ -992,9 +992,13 @@ impl Runtime {
         }
     }
 
-    /// Whether auto-approve is on for a session.
+    /// Whether auto-approve ("loop") is effectively on for a session: either the daemon
+    /// runs fully unattended (`server.auto_approve`) or this session was toggled on. The
+    /// config flag is a floor, not an override — it can't be turned off per-session, and
+    /// it never reaches `forbid` tools.
     pub fn auto_approve_enabled(&self, session: &str) -> bool {
-        self.inner.auto_approve.lock().unwrap().contains(session)
+        self.inner.config.server.auto_approve
+            || self.inner.auto_approve.lock().unwrap().contains(session)
     }
 
     /// Deterministic plan demo: propose a one-step `fs.read` plan and, if the user
@@ -1307,6 +1311,81 @@ mod tests {
             "denied tool must not start"
         );
         assert!(!rt.config().workspace.join("nope.txt").exists());
+    }
+
+    /// A test runtime with the daemon-wide `server.auto_approve` floor turned on.
+    fn test_runtime_auto_approve() -> Runtime {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = Config::demo_default();
+        cfg.server.auto_approve = true;
+        cfg.workspace = std::env::temp_dir().join(format!("harness-rt-aa-{}", std::process::id()));
+        cfg.presets_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("presets");
+        Runtime::new(store, cfg)
+    }
+
+    /// `server.auto_approve = true` runs an `approve`-class tool with no prompt.
+    #[tokio::test]
+    async fn config_auto_approve_runs_approve_class_without_prompt() {
+        let rt = test_runtime_auto_approve();
+        let session = rt.create_session("Loop", None).unwrap();
+        rt.inner.graduated.lock().unwrap().insert(session.clone());
+
+        // fs.write is `approve` under dev_default — no interactive approval is sent.
+        rt.handle_user_message(
+            &session,
+            r#"/tool fs.write {"path":"loop.txt","content":"unattended"}"#,
+        )
+        .await
+        .unwrap();
+
+        let kinds: Vec<_> = rt
+            .store()
+            .events_since(&session, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.type_tag())
+            .collect();
+        assert!(
+            !kinds.contains(&"tool.approval_required"),
+            "auto_approve floor must not prompt for approve-class tools"
+        );
+        assert!(kinds.contains(&"tool.approved"));
+        assert!(kinds.contains(&"tool.finished"));
+        assert_eq!(
+            std::fs::read_to_string(rt.config().workspace.join("loop.txt")).unwrap(),
+            "unattended"
+        );
+    }
+
+    /// The `server.auto_approve` floor never reaches a `forbid` tool: the allowlist-first
+    /// safety contract holds even with the daemon in fully-unattended mode.
+    #[tokio::test]
+    async fn config_auto_approve_still_forbids() {
+        let rt = test_runtime_auto_approve();
+        let session = rt
+            .create_session_with_preset("Repo", None, Some("repo-assistant"))
+            .unwrap();
+        rt.inner.graduated.lock().unwrap().insert(session.clone());
+
+        // `github.merge_pull_request` is explicitly `forbid` in the repo-assistant preset.
+        rt.handle_user_message(&session, r#"/tool github.merge_pull_request {}"#)
+            .await
+            .unwrap();
+
+        let kinds: Vec<_> = rt
+            .store()
+            .events_since(&session, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.type_tag())
+            .collect();
+        assert!(
+            !kinds.contains(&"tool.approved") && !kinds.contains(&"tool.started"),
+            "a forbidden tool must never run, auto_approve or not"
+        );
     }
 
     /// Approving with `always` records a trust grant; the next matching call auto-runs.

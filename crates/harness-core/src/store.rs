@@ -150,7 +150,10 @@ impl Store {
     /// (Events are removed explicitly so this holds regardless of the FK pragma.)
     pub fn delete_session(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM events WHERE session = ?1", rusqlite::params![id])?;
+        conn.execute(
+            "DELETE FROM events WHERE session = ?1",
+            rusqlite::params![id],
+        )?;
         let n = conn.execute("DELETE FROM sessions WHERE id = ?1", rusqlite::params![id])?;
         Ok(n > 0)
     }

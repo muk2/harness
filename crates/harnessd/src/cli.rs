@@ -380,6 +380,11 @@ user_name = "you"
 # Bind loopback by default. In production bind only the Tailscale interface.
 bind = "127.0.0.1:8787"
 db_path = "harness.db"
+# Run every session unattended: approve-class tools execute without prompting and
+# delegated CLIs (e.g. `claude`) get autonomy. `forbid` tools are STILL blocked, so
+# the allowlist-first safety floor is unchanged. Leave false unless you fully trust
+# this daemon (headless / phone-driven use). Default: false.
+# auto_approve = true
 
 [roles]
 main = "mock"
