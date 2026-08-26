@@ -139,11 +139,9 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
         if let Ok(id) = rest.create_session("New session").await {
             sessions = rest.list_sessions().await.unwrap_or_default();
             app = App::new(sessions);
-            app.open_session(&id);
-            let _ = conn.outgoing.send(ClientMessage::Subscribe {
-                session: id,
-                from_seq: 0,
-            });
+            if let Some(cmd) = app.open_session(&id) {
+                let _ = conn.outgoing.send(cmd);
+            }
         }
     }
 
@@ -180,8 +178,7 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                                 match rest.create_session("New session").await {
                                     Ok(id) => {
                                         app.set_sessions(rest.list_sessions().await.unwrap_or_default());
-                                        app.open_session(&id);
-                                        let _ = conn.outgoing.send(ClientMessage::Subscribe { session: id, from_seq: 0 });
+                                        if let Some(cmd) = app.open_session(&id) { let _ = conn.outgoing.send(cmd); }
                                     }
                                     Err(e) => { app.status = format!("create failed: {e}"); }
                                 }
@@ -197,9 +194,8 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                                     Ok(sid) => {
                                         app.screen = app::Screen::Chat;
                                         app.set_sessions(rest.list_sessions().await.unwrap_or_default());
-                                        app.open_session(&sid);
                                         app.status = format!("using {id}");
-                                        let _ = conn.outgoing.send(ClientMessage::Subscribe { session: sid, from_seq: 0 });
+                                        if let Some(cmd) = app.open_session(&sid) { let _ = conn.outgoing.send(cmd); }
                                     }
                                     Err(e) => app.status = format!("could not use {id}: {e}"),
                                 }
@@ -213,9 +209,8 @@ async fn run_interactive(endpoint: Endpoint) -> Result<()> {
                                             Ok(sid) => {
                                                 app.screen = app::Screen::Chat;
                                                 app.set_sessions(rest.list_sessions().await.unwrap_or_default());
-                                                app.open_session(&sid);
                                                 app.status = format!("added + using {id}");
-                                                let _ = conn.outgoing.send(ClientMessage::Subscribe { session: sid, from_seq: 0 });
+                                                if let Some(cmd) = app.open_session(&sid) { let _ = conn.outgoing.send(cmd); }
                                             }
                                             Err(e) => app.status = format!("added {id}, but session failed: {e}"),
                                         }
@@ -292,8 +287,24 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
         };
     }
 
+    // Switch between / close open session tabs (Ctrl-←/→, Ctrl-W).
+    if mods.contains(KeyModifiers::CONTROL) {
+        match code {
+            KeyCode::Right => {
+                app.switch_tab(1);
+                return None;
+            }
+            KeyCode::Left => {
+                app.switch_tab(-1);
+                return None;
+            }
+            KeyCode::Char('w') => return app.close_active_tab().map(Action::Send),
+            _ => {}
+        }
+    }
+
     // Pending approval intercepts y/n/a (a = approve + always allow this tool/scope).
-    if app.pending.is_some() {
+    if app.pending().is_some() {
         match code {
             KeyCode::Char('y') => return app.resolve_pending(true, false).map(Action::Send),
             KeyCode::Char('a') => return app.resolve_pending(true, true).map(Action::Send),
@@ -303,7 +314,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Option<Action
     }
 
     // Pending plan intercepts p/x (approve/deny the whole plan).
-    if app.pending_plan.is_some() {
+    if app.pending_plan().is_some() {
         match code {
             KeyCode::Char('p') => return app.resolve_plan(true).map(Action::Send),
             KeyCode::Char('x') => return app.resolve_plan(false).map(Action::Send),

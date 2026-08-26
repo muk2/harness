@@ -173,224 +173,50 @@ pub struct ApprovalCard {
     pub reversibility: String,
 }
 
-/// Which pane has focus.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Focus {
-    Sessions,
-    Input,
-}
-
-pub struct App {
-    pub sessions: Vec<SessionRow>,
-    pub selected: usize,
-    pub active_session: Option<String>,
+/// All the per-session state for one *open* session. Holding one of these per open
+/// session — instead of a single active buffer — is what lets the TUI juggle many
+/// sessions at once: you switch instantly (no re-subscribe/replay) and background
+/// sessions keep streaming into their own buffer while you read another.
+#[derive(Debug, Clone)]
+pub struct SessionView {
     pub transcript: Vec<Line>,
     /// In-progress streaming assistant text (coalesced deltas), if any.
     pub streaming: Option<String>,
-    pub input: String,
-    pub focus: Focus,
-    pub status: String,
+    /// Latest agent status for this session (drives the tab busy dot + the status bar
+    /// when this session is active). Lower-case, e.g. `idle` / `running`.
+    pub agent_status: String,
     pub usage: String,
     pub pending: Option<ApprovalCard>,
     /// Id of a proposed plan awaiting the user's batch approval, if any.
     pub pending_plan: Option<String>,
-    pub should_quit: bool,
-    // ── Providers/settings screen ──
-    pub screen: Screen,
-    pub providers: Vec<ProviderRow>,
-    pub prov_sel: usize,
-    pub prov_mode: ProviderMode,
-    /// Selection index in the Add-provider template menu.
-    pub add_sel: usize,
-    /// API-key buffer while in KeyEntry mode (rendered masked).
-    pub key_buffer: String,
-    /// Spinner frame, advanced on tick while the agent is busy.
-    pub spinner: usize,
-    /// Whether the help overlay is showing.
-    pub show_help: bool,
-    /// Auto-approve ("loop") mode for the active session — approve-class tools run
-    /// without prompting.
+    /// Auto-approve ("loop") mode for this session.
     pub auto_approve: bool,
-    /// How many lines the transcript is scrolled **up from the bottom** (0 = follow the
-    /// latest). Lets you read back through history.
+    /// Lines scrolled **up from the bottom** (0 = follow latest).
     pub transcript_scroll: usize,
 }
 
-impl App {
-    pub fn new(sessions: Vec<SessionRow>) -> Self {
-        App {
-            sessions,
-            selected: 0,
-            active_session: None,
+impl Default for SessionView {
+    fn default() -> Self {
+        SessionView {
             transcript: Vec::new(),
             streaming: None,
-            input: String::new(),
-            focus: Focus::Input,
-            status: "idle".into(),
+            agent_status: "idle".into(),
             usage: String::new(),
             pending: None,
             pending_plan: None,
-            should_quit: false,
-            screen: Screen::Chat,
-            providers: Vec::new(),
-            prov_sel: 0,
-            prov_mode: ProviderMode::List,
-            add_sel: 0,
-            key_buffer: String::new(),
-            spinner: 0,
-            show_help: false,
             auto_approve: false,
             transcript_scroll: 0,
         }
     }
+}
 
-    /// Scroll the transcript up (toward older messages).
-    pub fn scroll_up(&mut self, lines: usize) {
-        self.transcript_scroll = self.transcript_scroll.saturating_add(lines);
-    }
-    /// Scroll toward the latest; 0 = following the bottom.
-    pub fn scroll_down(&mut self, lines: usize) {
-        self.transcript_scroll = self.transcript_scroll.saturating_sub(lines);
-    }
-    /// Jump to the very top (clamped in the renderer).
-    pub fn scroll_to_top(&mut self) {
-        self.transcript_scroll = usize::MAX;
-    }
-    /// Jump back to the latest and resume following.
-    pub fn scroll_to_bottom(&mut self) {
-        self.transcript_scroll = 0;
-    }
-
-    /// Toggle auto-approve for the active session; returns the command to send (and, if a
-    /// card is currently pending, approves it so you're not left with a stale prompt).
-    pub fn toggle_auto_approve(&mut self) -> Vec<ClientMessage> {
-        let Some(session) = self.active_session.clone() else {
-            return Vec::new();
-        };
-        self.auto_approve = !self.auto_approve;
-        let mut cmds = vec![ClientMessage::SetAutoApprove {
-            session: session.clone(),
-            enabled: self.auto_approve,
-        }];
-        if self.auto_approve {
-            if let Some(card) = self.pending.take() {
-                cmds.push(ClientMessage::Approve {
-                    session,
-                    call_id: card.call_id,
-                    always: false,
-                });
-            }
-        }
-        cmds
-    }
-
-    /// Whether the agent is mid-turn (drives the spinner + a redraw on tick).
+impl SessionView {
+    /// Whether this session's agent is mid-turn (drives the spinner / tab busy dot).
     pub fn is_busy(&self) -> bool {
-        matches!(self.status.as_str(), "running" | "waiting_approval")
+        matches!(self.agent_status.as_str(), "running" | "waiting_approval")
     }
 
-    /// The provider id of the active session (for the status bar).
-    pub fn active_provider(&self) -> Option<&str> {
-        let id = self.active_session.as_deref()?;
-        self.sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.provider.as_str())
-    }
-
-    /// Refresh the provider list in place (keeps the screen + clamps the selection).
-    pub fn set_providers(&mut self, rows: Vec<ProviderRow>) {
-        self.providers = rows;
-        if self.prov_sel >= self.providers.len() {
-            self.prov_sel = self.providers.len().saturating_sub(1);
-        }
-    }
-
-    /// Enter the providers screen with a fresh list.
-    pub fn open_providers(&mut self, rows: Vec<ProviderRow>) {
-        self.providers = rows;
-        self.screen = Screen::Providers;
-        self.prov_mode = ProviderMode::List;
-        self.prov_sel = 0;
-    }
-
-    /// The provider id currently selected in the List pane, if any.
-    pub fn selected_provider_id(&self) -> Option<String> {
-        self.providers.get(self.prov_sel).map(|p| p.id.clone())
-    }
-
-    /// The template currently highlighted in the Add menu.
-    pub fn selected_template(&self) -> Option<ProviderTemplate> {
-        provider_templates().into_iter().nth(self.add_sel)
-    }
-
-    /// Cycle the selected provider to the next model for its kind. Returns
-    /// `(id, kind, next_model)` to persist, or `None` if the kind has no candidates.
-    pub fn cycle_selected_model(&self) -> Option<(String, String, String)> {
-        let p = self.providers.get(self.prov_sel)?;
-        let models = models_for_kind(&p.kind);
-        if models.is_empty() {
-            return None;
-        }
-        let idx = models
-            .iter()
-            .position(|m| *m == p.model)
-            .unwrap_or(usize::MAX);
-        let next = models[idx.wrapping_add(1) % models.len()];
-        Some((p.id.clone(), p.kind.clone(), next.to_string()))
-    }
-
-    /// The id of the currently selected session in the list, if any.
-    pub fn selected_session_id(&self) -> Option<&str> {
-        self.sessions.get(self.selected).map(|s| s.id.as_str())
-    }
-
-    /// Replace the session list (after a REST refresh).
-    pub fn set_sessions(&mut self, sessions: Vec<SessionRow>) {
-        self.sessions = sessions;
-        if self.selected >= self.sessions.len() {
-            self.selected = self.sessions.len().saturating_sub(1);
-        }
-    }
-
-    /// Make `id` the active session and reset the transcript view, focusing the input so
-    /// the user can immediately type.
-    pub fn open_session(&mut self, id: &str) {
-        self.active_session = Some(id.to_string());
-        self.transcript.clear();
-        self.streaming = None;
-        self.pending = None;
-        self.pending_plan = None;
-        self.auto_approve = false; // per-session; re-toggle in the new session if wanted
-        self.transcript_scroll = 0;
-        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
-            self.selected = i;
-        }
-        self.focus = Focus::Input;
-    }
-
-    /// Apply a server message to the state. Only events for the active session mutate
-    /// the transcript. Returns any [`ClientMessage`] the update wants to send back.
-    pub fn on_server_message(&mut self, msg: ServerMessage) -> Option<ClientMessage> {
-        match msg {
-            ServerMessage::Welcome(w) => {
-                self.status = format!("connected · {}", w.daemon);
-            }
-            ServerMessage::Event(env) => {
-                if self.active_session.as_deref() != Some(env.session.as_str()) {
-                    return None;
-                }
-                self.apply_event(env.event);
-            }
-            ServerMessage::Error { code, message } => {
-                self.transcript
-                    .push(Line::Error(format!("{code}: {message}")));
-            }
-            ServerMessage::Ack { .. } | ServerMessage::Unknown => {}
-        }
-        None
-    }
-
+    /// Apply one event to this session's view. Pure state transition, no I/O.
     fn apply_event(&mut self, event: Event) {
         match event {
             Event::SessionCreated { title, .. } => {
@@ -459,17 +285,13 @@ impl App {
                     (Some(t), None) => t.to_string(),
                     _ => "running…".to_string(),
                 };
-                let loc = path
-                    .or(cwd)
-                    .map(|l| format!("  · {l}"))
-                    .unwrap_or_default();
+                let loc = path.or(cwd).map(|l| format!("  · {l}")).unwrap_or_default();
                 self.transcript.push(Line::Tool {
                     summary: format!("{label}{loc}"),
                     status: "running".into(),
                 });
             }
             Event::ToolOutput { chunk, .. } => {
-                // Stream command output into the transcript, one line per output line.
                 for line in chunk.lines() {
                     self.transcript.push(Line::ToolOut(line.to_string()));
                 }
@@ -485,7 +307,7 @@ impl App {
                 });
             }
             Event::AgentStatusChanged { status } => {
-                self.status = format!("{status:?}").to_lowercase();
+                self.agent_status = format!("{status:?}").to_lowercase();
             }
             Event::UsageUpdated { usage } => {
                 self.usage = format!(
@@ -523,6 +345,367 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// A tab in the open-session strip: what the TUI shows across the top of the transcript.
+pub struct OpenTab {
+    pub title: String,
+    pub active: bool,
+    pub busy: bool,
+}
+
+/// Which pane has focus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Focus {
+    Sessions,
+    Input,
+}
+
+pub struct App {
+    pub sessions: Vec<SessionRow>,
+    pub selected: usize,
+    /// The currently-focused open session (one of `open`), if any.
+    pub active_session: Option<String>,
+    /// Open sessions in tab order. Each has a buffer in `views`; each is subscribed on
+    /// the daemon, so background tabs keep streaming while you read another.
+    pub open: Vec<String>,
+    /// Per-open-session view buffers, keyed by session id (always in sync with `open`).
+    pub views: std::collections::HashMap<String, SessionView>,
+    pub input: String,
+    pub focus: Focus,
+    /// Global status/toast line (connection state, action feedback, and the active
+    /// session's agent status). Not per-session — see [`SessionView::agent_status`].
+    pub status: String,
+    pub should_quit: bool,
+    // ── Providers/settings screen ──
+    pub screen: Screen,
+    pub providers: Vec<ProviderRow>,
+    pub prov_sel: usize,
+    pub prov_mode: ProviderMode,
+    /// Selection index in the Add-provider template menu.
+    pub add_sel: usize,
+    /// API-key buffer while in KeyEntry mode (rendered masked).
+    pub key_buffer: String,
+    /// Spinner frame, advanced on tick while the agent is busy.
+    pub spinner: usize,
+    /// Whether the help overlay is showing.
+    pub show_help: bool,
+}
+
+impl App {
+    pub fn new(sessions: Vec<SessionRow>) -> Self {
+        App {
+            sessions,
+            selected: 0,
+            active_session: None,
+            open: Vec::new(),
+            views: std::collections::HashMap::new(),
+            input: String::new(),
+            focus: Focus::Input,
+            status: "idle".into(),
+            should_quit: false,
+            screen: Screen::Chat,
+            providers: Vec::new(),
+            prov_sel: 0,
+            prov_mode: ProviderMode::List,
+            add_sel: 0,
+            key_buffer: String::new(),
+            spinner: 0,
+            show_help: false,
+        }
+    }
+
+    // ── Active-session view accessors ──────────────────────────────────────────
+    // Rendering + key handling read the active session's buffer through these, so the
+    // rest of the code doesn't care that state is now per-session.
+
+    /// The active session's view buffer, if a session is open.
+    pub fn active_view(&self) -> Option<&SessionView> {
+        self.active_session
+            .as_ref()
+            .and_then(|id| self.views.get(id))
+    }
+    /// Mutable access to the active session's view buffer.
+    pub fn active_view_mut(&mut self) -> Option<&mut SessionView> {
+        match &self.active_session {
+            Some(id) => self.views.get_mut(id),
+            None => None,
+        }
+    }
+    /// The active transcript (empty slice when nothing is open).
+    pub fn transcript(&self) -> &[Line] {
+        self.active_view()
+            .map(|v| v.transcript.as_slice())
+            .unwrap_or(&[])
+    }
+    /// The active session's in-progress streaming text, if any.
+    pub fn streaming(&self) -> Option<&str> {
+        self.active_view().and_then(|v| v.streaming.as_deref())
+    }
+    /// The active session's token-usage string.
+    pub fn usage(&self) -> &str {
+        self.active_view().map(|v| v.usage.as_str()).unwrap_or("")
+    }
+    /// The active session's pending approval card, if any.
+    pub fn pending(&self) -> Option<&ApprovalCard> {
+        self.active_view().and_then(|v| v.pending.as_ref())
+    }
+    /// The active session's pending plan id, if any.
+    pub fn pending_plan(&self) -> Option<&str> {
+        self.active_view().and_then(|v| v.pending_plan.as_deref())
+    }
+    /// The active session's scroll offset (lines up from bottom).
+    pub fn transcript_scroll(&self) -> usize {
+        self.active_view().map(|v| v.transcript_scroll).unwrap_or(0)
+    }
+    /// Whether auto-approve is on for the active session.
+    pub fn auto_approve(&self) -> bool {
+        self.active_view().map(|v| v.auto_approve).unwrap_or(false)
+    }
+
+    /// The open sessions as tabs (title resolved from the session list; busy dot from the
+    /// per-session agent status). Order matches `open`.
+    pub fn open_tabs(&self) -> Vec<OpenTab> {
+        self.open
+            .iter()
+            .map(|id| {
+                let title = self
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| id.clone());
+                OpenTab {
+                    title,
+                    active: self.active_session.as_deref() == Some(id.as_str()),
+                    busy: self.views.get(id).map(|v| v.is_busy()).unwrap_or(false),
+                }
+            })
+            .collect()
+    }
+
+    /// Scroll the transcript up (toward older messages).
+    pub fn scroll_up(&mut self, lines: usize) {
+        if let Some(v) = self.active_view_mut() {
+            v.transcript_scroll = v.transcript_scroll.saturating_add(lines);
+        }
+    }
+    /// Scroll toward the latest; 0 = following the bottom.
+    pub fn scroll_down(&mut self, lines: usize) {
+        if let Some(v) = self.active_view_mut() {
+            v.transcript_scroll = v.transcript_scroll.saturating_sub(lines);
+        }
+    }
+    /// Jump to the very top (clamped in the renderer).
+    pub fn scroll_to_top(&mut self) {
+        if let Some(v) = self.active_view_mut() {
+            v.transcript_scroll = usize::MAX;
+        }
+    }
+    /// Jump back to the latest and resume following.
+    pub fn scroll_to_bottom(&mut self) {
+        if let Some(v) = self.active_view_mut() {
+            v.transcript_scroll = 0;
+        }
+    }
+
+    /// Toggle auto-approve for the active session; returns the command to send (and, if a
+    /// card is currently pending, approves it so you're not left with a stale prompt).
+    pub fn toggle_auto_approve(&mut self) -> Vec<ClientMessage> {
+        let Some(session) = self.active_session.clone() else {
+            return Vec::new();
+        };
+        let Some(view) = self.active_view_mut() else {
+            return Vec::new();
+        };
+        view.auto_approve = !view.auto_approve;
+        let enabled = view.auto_approve;
+        let card = if enabled { view.pending.take() } else { None };
+        let mut cmds = vec![ClientMessage::SetAutoApprove {
+            session: session.clone(),
+            enabled,
+        }];
+        if let Some(card) = card {
+            cmds.push(ClientMessage::Approve {
+                session,
+                call_id: card.call_id,
+                always: false,
+            });
+        }
+        cmds
+    }
+
+    /// Whether the active agent is mid-turn (drives the spinner + a redraw on tick).
+    pub fn is_busy(&self) -> bool {
+        self.active_view().map(|v| v.is_busy()).unwrap_or(false)
+    }
+
+    /// The provider id of the active session (for the status bar).
+    pub fn active_provider(&self) -> Option<&str> {
+        let id = self.active_session.as_deref()?;
+        self.sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.provider.as_str())
+    }
+
+    /// Refresh the provider list in place (keeps the screen + clamps the selection).
+    pub fn set_providers(&mut self, rows: Vec<ProviderRow>) {
+        self.providers = rows;
+        if self.prov_sel >= self.providers.len() {
+            self.prov_sel = self.providers.len().saturating_sub(1);
+        }
+    }
+
+    /// Enter the providers screen with a fresh list.
+    pub fn open_providers(&mut self, rows: Vec<ProviderRow>) {
+        self.providers = rows;
+        self.screen = Screen::Providers;
+        self.prov_mode = ProviderMode::List;
+        self.prov_sel = 0;
+    }
+
+    /// The provider id currently selected in the List pane, if any.
+    pub fn selected_provider_id(&self) -> Option<String> {
+        self.providers.get(self.prov_sel).map(|p| p.id.clone())
+    }
+
+    /// The template currently highlighted in the Add menu.
+    pub fn selected_template(&self) -> Option<ProviderTemplate> {
+        provider_templates().into_iter().nth(self.add_sel)
+    }
+
+    /// Cycle the selected provider to the next model for its kind. Returns
+    /// `(id, kind, next_model)` to persist, or `None` if the kind has no candidates.
+    pub fn cycle_selected_model(&self) -> Option<(String, String, String)> {
+        let p = self.providers.get(self.prov_sel)?;
+        let models = models_for_kind(&p.kind);
+        if models.is_empty() {
+            return None;
+        }
+        let idx = models
+            .iter()
+            .position(|m| *m == p.model)
+            .unwrap_or(usize::MAX);
+        let next = models[idx.wrapping_add(1) % models.len()];
+        Some((p.id.clone(), p.kind.clone(), next.to_string()))
+    }
+
+    /// The id of the currently selected session in the list, if any.
+    pub fn selected_session_id(&self) -> Option<&str> {
+        self.sessions.get(self.selected).map(|s| s.id.as_str())
+    }
+
+    /// Replace the session list (after a REST refresh).
+    pub fn set_sessions(&mut self, sessions: Vec<SessionRow>) {
+        self.sessions = sessions;
+        if self.selected >= self.sessions.len() {
+            self.selected = self.sessions.len().saturating_sub(1);
+        }
+    }
+
+    /// Open `id` as a tab and focus it. If it's already open we just switch to it
+    /// (instant — no re-subscribe, no replay); otherwise we register a fresh buffer and
+    /// return a `Subscribe` so the daemon starts streaming it. Focuses the input.
+    pub fn open_session(&mut self, id: &str) -> Option<ClientMessage> {
+        self.focus = Focus::Input;
+        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+            self.selected = i;
+        }
+        let already_open = self.views.contains_key(id);
+        self.active_session = Some(id.to_string());
+        if already_open {
+            self.sync_status_from_active();
+            return None;
+        }
+        self.open.push(id.to_string());
+        self.views.insert(id.to_string(), SessionView::default());
+        self.sync_status_from_active();
+        Some(ClientMessage::Subscribe {
+            session: id.to_string(),
+            from_seq: 0,
+        })
+    }
+
+    /// Switch focus to the next / previous open tab (wrapping). No-op with <2 open. Never
+    /// re-subscribes — background tabs are already live.
+    pub fn switch_tab(&mut self, delta: isize) {
+        if self.open.len() < 2 {
+            return;
+        }
+        let cur = self
+            .active_session
+            .as_ref()
+            .and_then(|id| self.open.iter().position(|o| o == id))
+            .unwrap_or(0) as isize;
+        let n = self.open.len() as isize;
+        let next = ((cur + delta) % n + n) % n;
+        self.active_session = Some(self.open[next as usize].clone());
+        if let Some(i) = self
+            .sessions
+            .iter()
+            .position(|s| Some(&s.id) == self.active_session.as_ref())
+        {
+            self.selected = i;
+        }
+        self.focus = Focus::Input;
+        self.sync_status_from_active();
+    }
+
+    /// Close the active tab: drop its buffer, focus a neighbour, and return an
+    /// `Unsubscribe` so the daemon stops streaming it. The session itself is untouched
+    /// (its log lives on the daemon) — this only closes the view.
+    pub fn close_active_tab(&mut self) -> Option<ClientMessage> {
+        let id = self.active_session.clone()?;
+        let pos = self.open.iter().position(|o| o == &id)?;
+        self.open.remove(pos);
+        self.views.remove(&id);
+        self.active_session = self
+            .open
+            .get(pos.min(self.open.len().saturating_sub(1)))
+            .cloned();
+        self.sync_status_from_active();
+        if self.active_session.is_none() {
+            self.focus = Focus::Sessions;
+        }
+        Some(ClientMessage::Unsubscribe { session: id })
+    }
+
+    /// Mirror the active session's agent status into the global status line so the status
+    /// bar reflects whichever tab you're looking at.
+    fn sync_status_from_active(&mut self) {
+        if let Some(v) = self.active_view() {
+            self.status = v.agent_status.clone();
+        }
+    }
+
+    /// Apply a server message. Events route to their session's buffer (open background
+    /// tabs keep updating); events for sessions we don't have open are ignored.
+    pub fn on_server_message(&mut self, msg: ServerMessage) -> Option<ClientMessage> {
+        match msg {
+            ServerMessage::Welcome(w) => {
+                self.status = format!("connected · {}", w.daemon);
+            }
+            ServerMessage::Event(env) => {
+                let is_active = self.active_session.as_deref() == Some(env.session.as_str());
+                let is_status = matches!(env.event, Event::AgentStatusChanged { .. });
+                if let Some(view) = self.views.get_mut(&env.session) {
+                    view.apply_event(env.event);
+                    // Keep the global status line in step with the active tab's agent.
+                    if is_active && is_status {
+                        self.status = view.agent_status.clone();
+                    }
+                }
+            }
+            ServerMessage::Error { code, message } => {
+                if let Some(v) = self.active_view_mut() {
+                    v.transcript.push(Line::Error(format!("{code}: {message}")));
+                }
+            }
+            ServerMessage::Ack { .. } | ServerMessage::Unknown => {}
+        }
+        None
+    }
 
     /// Move the session selection.
     pub fn select_prev(&mut self) {
@@ -536,17 +719,10 @@ impl App {
         }
     }
 
-    /// Open the selected session: returns a subscribe command and resets the transcript.
+    /// Open the selected session as a tab and focus it (instant if already open).
     pub fn open_selected(&mut self) -> Option<ClientMessage> {
         let id = self.selected_session_id()?.to_string();
-        self.active_session = Some(id.clone());
-        self.transcript.clear();
-        self.streaming = None;
-        self.pending = None;
-        Some(ClientMessage::Subscribe {
-            session: id,
-            from_seq: 0,
-        })
+        self.open_session(&id)
     }
 
     /// Submit the input as a user message to the active session.
@@ -556,15 +732,18 @@ impl App {
         if content.trim().is_empty() {
             return None;
         }
-        self.transcript_scroll = 0; // jump to bottom so you see your message + the reply
+        // Jump to bottom so you see your message + the reply.
+        if let Some(v) = self.active_view_mut() {
+            v.transcript_scroll = 0;
+        }
         Some(ClientMessage::SendMessage { session, content })
     }
 
     /// Resolve a pending approval. `always` records a trust grant so future matching
     /// calls auto-approve (progressive trust, §7.3).
     pub fn resolve_pending(&mut self, approve: bool, always: bool) -> Option<ClientMessage> {
-        let card = self.pending.take()?;
         let session = self.active_session.clone()?;
+        let card = self.active_view_mut()?.pending.take()?;
         Some(if approve {
             ClientMessage::Approve {
                 session,
@@ -582,8 +761,8 @@ impl App {
 
     /// Resolve a proposed plan (batch approval, §7.4).
     pub fn resolve_plan(&mut self, approve: bool) -> Option<ClientMessage> {
-        let plan_id = self.pending_plan.take()?;
         let session = self.active_session.clone()?;
+        let plan_id = self.active_view_mut()?.pending_plan.take()?;
         Some(ClientMessage::ResolvePlan {
             session,
             plan_id,
@@ -610,37 +789,82 @@ mod tests {
     #[test]
     fn streaming_deltas_coalesce_then_finalize() {
         let mut app = App::new(vec![]);
-        app.active_session = Some("s1".into());
+        app.open_session("s1");
         app.on_server_message(env("s1", Event::AssistantDelta { text: "Hel".into() }));
         app.on_server_message(env("s1", Event::AssistantDelta { text: "lo".into() }));
-        assert_eq!(app.streaming.as_deref(), Some("Hello"));
+        assert_eq!(app.streaming(), Some("Hello"));
         app.on_server_message(env(
             "s1",
             Event::AssistantMessage {
                 content: "Hello".into(),
             },
         ));
-        assert!(app.streaming.is_none());
-        assert!(matches!(app.transcript.last(), Some(Line::Assistant(t)) if t == "Hello"));
+        assert!(app.streaming().is_none());
+        assert!(matches!(app.transcript().last(), Some(Line::Assistant(t)) if t == "Hello"));
     }
 
     #[test]
-    fn events_for_other_sessions_are_ignored() {
+    fn events_for_unopened_sessions_are_ignored() {
         let mut app = App::new(vec![]);
-        app.active_session = Some("s1".into());
+        app.open_session("s1");
+        // s2 was never opened → no buffer → event dropped; s1's transcript untouched.
         app.on_server_message(env(
             "s2",
             Event::UserMessage {
                 content: "nope".into(),
             },
         ));
-        assert!(app.transcript.is_empty());
+        assert!(app.transcript().is_empty());
+    }
+
+    #[test]
+    fn open_background_tab_buffers_while_another_is_active() {
+        let mut app = App::new(vec![]);
+        // Open two tabs; s2 becomes active, s1 is the background tab.
+        assert!(app.open_session("s1").is_some()); // new → Subscribe
+        assert!(app.open_session("s2").is_some());
+        assert_eq!(app.active_session.as_deref(), Some("s2"));
+
+        // An event for the background tab still lands in its buffer…
+        app.on_server_message(env(
+            "s1",
+            Event::UserMessage {
+                content: "background work".into(),
+            },
+        ));
+        // …not in the active view.
+        assert!(app.transcript().is_empty());
+
+        // Switching back is instant (no Subscribe) and the buffered line is there.
+        assert!(app.open_session("s1").is_none()); // already open → no Subscribe
+        assert!(matches!(app.transcript().last(), Some(Line::User(t)) if t == "background work"));
+
+        // Closing the active tab unsubscribes it and focuses the neighbour.
+        let cmd = app.close_active_tab();
+        assert!(matches!(cmd, Some(ClientMessage::Unsubscribe { session }) if session == "s1"));
+        assert_eq!(app.active_session.as_deref(), Some("s2"));
+        assert_eq!(app.open, vec!["s2".to_string()]);
+    }
+
+    #[test]
+    fn switch_tab_cycles_open_sessions() {
+        let mut app = App::new(vec![]);
+        app.open_session("a");
+        app.open_session("b");
+        app.open_session("c");
+        assert_eq!(app.active_session.as_deref(), Some("c"));
+        app.switch_tab(1); // wraps c → a
+        assert_eq!(app.active_session.as_deref(), Some("a"));
+        app.switch_tab(-1); // wraps a → c
+        assert_eq!(app.active_session.as_deref(), Some("c"));
+        app.switch_tab(-1); // c → b
+        assert_eq!(app.active_session.as_deref(), Some("b"));
     }
 
     #[test]
     fn approval_flow_sets_card_and_resolves_to_commands() {
         let mut app = App::new(vec![]);
-        app.active_session = Some("s1".into());
+        app.open_session("s1");
         app.on_server_message(env(
             "s1",
             Event::ToolApprovalRequired {
@@ -651,7 +875,7 @@ mod tests {
                 expires_at: "2026-08-06T00:05:00Z".into(),
             },
         ));
-        assert!(app.pending.is_some(), "approval card must be raised");
+        assert!(app.pending().is_some(), "approval card must be raised");
 
         // "always allow" resolves to Approve{always:true} for the right call.
         match app.resolve_pending(true, true) {
@@ -663,7 +887,7 @@ mod tests {
             }
             other => panic!("expected Approve, got {other:?}"),
         }
-        assert!(app.pending.is_none(), "card cleared after resolving");
+        assert!(app.pending().is_none(), "card cleared after resolving");
 
         // A denial with note-less deny.
         app.on_server_message(env(
@@ -685,7 +909,7 @@ mod tests {
     #[test]
     fn plan_flow_sets_pending_and_resolves() {
         let mut app = App::new(vec![]);
-        app.active_session = Some("s1".into());
+        app.open_session("s1");
         app.on_server_message(env(
             "s1",
             Event::PlanProposed {
@@ -693,12 +917,12 @@ mod tests {
                 steps: vec![],
             },
         ));
-        assert_eq!(app.pending_plan.as_deref(), Some("p1"));
+        assert_eq!(app.pending_plan(), Some("p1"));
         assert!(matches!(
             app.resolve_plan(true),
             Some(ClientMessage::ResolvePlan { plan_id, approve, .. }) if plan_id == "p1" && approve
         ));
-        assert!(app.pending_plan.is_none());
+        assert!(app.pending_plan().is_none());
     }
 
     #[test]
@@ -755,7 +979,7 @@ mod tests {
     #[test]
     fn tool_lifecycle_renders_command_and_output() {
         let mut app = App::new(vec![]);
-        app.active_session = Some("s1".into());
+        app.open_session("s1");
         // A shell command shows as `$ …`, output streams line-by-line, then a status.
         app.on_server_message(env(
             "s1",
@@ -792,7 +1016,7 @@ mod tests {
             },
         ));
 
-        let has = |pred: &dyn Fn(&Line) -> bool| app.transcript.iter().any(pred);
+        let has = |pred: &dyn Fn(&Line) -> bool| app.transcript().iter().any(pred);
         assert!(has(
             &|l| matches!(l, Line::Tool { summary, .. } if summary == "$ echo hi && ls")
         ));
@@ -825,25 +1049,25 @@ mod tests {
     #[test]
     fn toggle_auto_approve_emits_command_and_clears_pending() {
         let mut app = App::new(vec![]);
-        app.active_session = Some("s1".into());
+        app.open_session("s1");
         // With a card pending, turning auto-approve ON also approves the current call.
-        app.pending = Some(ApprovalCard {
+        app.active_view_mut().unwrap().pending = Some(ApprovalCard {
             call_id: "c1".into(),
             summary: "x".into(),
             reversibility: "Reversible".into(),
         });
         let cmds = app.toggle_auto_approve();
-        assert!(app.auto_approve);
+        assert!(app.auto_approve());
         assert!(cmds
             .iter()
             .any(|c| matches!(c, ClientMessage::SetAutoApprove { enabled: true, .. })));
         assert!(cmds
             .iter()
             .any(|c| matches!(c, ClientMessage::Approve { call_id, .. } if call_id == "c1")));
-        assert!(app.pending.is_none());
+        assert!(app.pending().is_none());
         // Toggling off just sends the disable command.
         let cmds = app.toggle_auto_approve();
-        assert!(!app.auto_approve);
+        assert!(!app.auto_approve());
         assert!(matches!(
             cmds.as_slice(),
             [ClientMessage::SetAutoApprove { enabled: false, .. }]
@@ -853,23 +1077,23 @@ mod tests {
     #[test]
     fn transcript_scroll_state() {
         let mut app = App::new(vec![]);
-        assert_eq!(app.transcript_scroll, 0); // follows bottom
+        app.open_session("s1"); // scroll acts on the active session's view
+        assert_eq!(app.transcript_scroll(), 0); // follows bottom
         app.scroll_up(10);
-        assert_eq!(app.transcript_scroll, 10);
+        assert_eq!(app.transcript_scroll(), 10);
         app.scroll_down(3);
-        assert_eq!(app.transcript_scroll, 7);
+        assert_eq!(app.transcript_scroll(), 7);
         app.scroll_down(100); // saturates at 0
-        assert_eq!(app.transcript_scroll, 0);
+        assert_eq!(app.transcript_scroll(), 0);
         app.scroll_to_top();
-        assert_eq!(app.transcript_scroll, usize::MAX);
+        assert_eq!(app.transcript_scroll(), usize::MAX);
         app.scroll_to_bottom();
-        assert_eq!(app.transcript_scroll, 0);
+        assert_eq!(app.transcript_scroll(), 0);
         // Sending a message jumps back to the bottom.
-        app.active_session = Some("s1".into());
         app.input = "hello".into();
         app.scroll_up(5);
         let _ = app.submit_input();
-        assert_eq!(app.transcript_scroll, 0);
+        assert_eq!(app.transcript_scroll(), 0);
     }
 
     #[test]

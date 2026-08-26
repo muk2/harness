@@ -40,11 +40,22 @@ pub fn draw(f: &mut Frame, app: &App) {
         .split(root[0]);
 
     draw_sessions(f, app, top[0]);
-    draw_transcript(f, app, top[1]);
+    // With sessions open, a one-row tab strip sits above the transcript so you can see
+    // and switch between everything you have open.
+    if app.open.is_empty() {
+        draw_transcript(f, app, top[1]);
+    } else {
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(top[1]);
+        draw_tabs(f, app, right[0]);
+        draw_transcript(f, app, right[1]);
+    }
     draw_input(f, app, root[1]);
     draw_status(f, app, root[2]);
 
-    if let Some(card) = &app.pending {
+    if let Some(card) = app.pending() {
         draw_approval(f, card);
     }
     // The providers/settings screen renders as a centered overlay on top.
@@ -192,9 +203,34 @@ fn draw_sessions(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(list, area);
 }
 
+/// The open-session tab strip (one row above the transcript).
+fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, tab) in app.open_tabs().iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let dot = if tab.busy { "● " } else { "" };
+        let style = if tab.active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(format!(" {dot}{} ", tab.title), style));
+    }
+    spans.push(Span::styled(
+        "  ^←/^→ switch · ^W close",
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
-    for item in &app.transcript {
+    for item in app.transcript() {
         match item {
             TLine::User(t) => lines.push(Line::from(vec![
                 Span::styled(
@@ -249,7 +285,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             ))),
         }
     }
-    if let Some(streaming) = &app.streaming {
+    if let Some(streaming) = app.streaming() {
         lines.push(Line::from(vec![
             Span::styled(
                 "bot  ",
@@ -257,7 +293,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                     .fg(Color::Magenta)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(streaming.clone()),
+            Span::raw(streaming.to_string()),
             Span::styled("▌", Style::default().fg(Color::Magenta)),
         ]));
     }
@@ -267,7 +303,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
     let height = area.height.saturating_sub(2) as usize;
     let total_rows: usize = lines.iter().map(|l| (l.width() / inner_w.max(1)) + 1).sum();
     let base = total_rows.saturating_sub(height); // bottom-following offset
-    let user = app.transcript_scroll.min(base); // clamp "scrolled up" amount
+    let user = app.transcript_scroll().min(base); // clamp "scrolled up" amount
     let scroll = (base - user) as u16;
 
     let scrolled = user > 0;
@@ -343,14 +379,17 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     } else {
         String::new()
     };
-    let auto = if app.auto_approve {
+    let auto = if app.auto_approve() {
         "AUTO-APPROVE · "
     } else {
         ""
     };
     let text = format!(
         " {busy}{} · model: {} · {}{} · ^P providers · ^A auto · ? help ",
-        app.status, provider, auto, app.usage
+        app.status,
+        provider,
+        auto,
+        app.usage()
     );
     let para = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan));
     f.render_widget(para, area);
@@ -361,8 +400,10 @@ fn draw_help(f: &mut Frame) {
     let area = centered(56, 60, f.area());
     f.render_widget(Clear, area);
     let rows = [
-        ("Enter", "send message / open selected session"),
+        ("Enter", "send message / open selected session (as a tab)"),
         ("Ctrl-N", "new session"),
+        ("Ctrl-←/→", "switch between open session tabs"),
+        ("Ctrl-W", "close the current session tab"),
         ("Ctrl-P", "providers & settings (add key / model)"),
         ("Tab", "switch focus (sessions ↔ input)"),
         ("↑ / ↓", "move selection"),
