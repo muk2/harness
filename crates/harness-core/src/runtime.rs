@@ -402,8 +402,12 @@ impl Runtime {
     /// finalized user/assistant messages are persisted; the intra-turn tool exchange is
     /// threaded in memory during [`Self::run_turn`].
     fn history(&self, session: &str) -> Result<Vec<Message>> {
-        let events = self.inner.store.events_since(session, 0)?;
-        let mut messages = Vec::new();
+        // Pull only the message rows (not every delta / tool-output row) from SQLite, so
+        // a long, tool-heavy session doesn't materialize its whole event log into RAM
+        // each turn. `None` = full history (behaviour-preserving); a window/compaction
+        // pass can pass a limit here later.
+        let events = self.inner.store.history_messages(session, None)?;
+        let mut messages = Vec::with_capacity(events.len());
         for env in events {
             match env.event {
                 Event::UserMessage { content } => messages.push(Message::user(content)),
@@ -419,9 +423,7 @@ impl Runtime {
         let summary = self
             .inner
             .store
-            .list_sessions()?
-            .into_iter()
-            .find(|s| s.id == session)
+            .get_session(session)?
             .ok_or_else(|| CoreError::UnknownSession(session.to_string()))?;
         self.find_provider(&summary.provider)
             .ok_or_else(|| CoreError::UnknownProvider(summary.provider))
@@ -434,9 +436,9 @@ impl Runtime {
         let policy_ref = self
             .inner
             .store
-            .list_sessions()
+            .get_session(session)
             .ok()
-            .and_then(|ss| ss.into_iter().find(|s| s.id == session))
+            .flatten()
             .map(|s| s.tool_policy)
             .unwrap_or_else(|| "default".to_string());
 

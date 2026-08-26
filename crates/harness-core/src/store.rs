@@ -11,7 +11,7 @@
 
 use crate::error::Result;
 use harness_proto::{ApprovalClass, Event, EventEnvelope, Seq};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use time::format_description::well_known::Rfc3339;
@@ -233,6 +233,87 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// Metadata for a *single* session (the "startup stub" lookup), without materializing
+    /// the whole session list. Returns `None` if the session doesn't exist. Use this on
+    /// per-turn hot paths (provider/policy resolution) instead of scanning
+    /// [`Self::list_sessions`].
+    pub fn get_session(&self, id: &str) -> Result<Option<SessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                r#"
+                SELECT s.id, s.title, s.provider, s.tool_policy, s.created_at,
+                       COALESCE(MAX(e.seq), 0)                AS last_seq,
+                       COALESCE(MAX(e.ts), s.created_at)      AS last_activity
+                FROM sessions s
+                LEFT JOIN events e ON e.session = s.id
+                WHERE s.id = ?1
+                GROUP BY s.id
+                "#,
+                [id],
+                |row| {
+                    Ok(SessionSummary {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        provider: row.get(2)?,
+                        tool_policy: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_seq: row.get(5)?,
+                        last_activity: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// The conversational message events (`user.message` / `assistant.message`) for a
+    /// session, oldest-first. `limit = Some(n)` keeps only the most recent `n` (still
+    /// returned oldest-first); `None` returns them all.
+    ///
+    /// Filtering by `event_type` at the SQL layer is the memory win: the whole-log
+    /// `events_since` deserializes every `assistant.delta` and `tool.output` row just to
+    /// throw them away when building history. Here the scan cost scales with the number of
+    /// turns, not with how chatty the tools were.
+    pub fn history_messages(
+        &self,
+        session: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<EventEnvelope>> {
+        let conn = self.conn.lock().unwrap();
+        let base = "SELECT seq, ts, payload FROM events \
+                    WHERE session = ?1 AND event_type IN ('user.message', 'assistant.message')";
+        let sql = match limit {
+            Some(_) => format!("{base} ORDER BY seq DESC LIMIT ?2"),
+            None => format!("{base} ORDER BY seq ASC"),
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let map = |row: &rusqlite::Row| -> rusqlite::Result<(Seq, String, String)> {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        };
+        let collected: Vec<(Seq, String, String)> = match limit {
+            Some(n) => stmt
+                .query_map(rusqlite::params![session, n as i64], map)?
+                .collect::<std::result::Result<_, _>>()?,
+            None => stmt
+                .query_map(rusqlite::params![session], map)?
+                .collect::<std::result::Result<_, _>>()?,
+        };
+        let mut out = Vec::with_capacity(collected.len());
+        for (seq, ts, payload) in collected {
+            out.push(EventEnvelope {
+                seq,
+                session: session.to_string(),
+                ts,
+                event: serde_json::from_str(&payload)?,
+            });
+        }
+        if limit.is_some() {
+            out.reverse(); // newest-first LIMIT → back to oldest-first
+        }
+        Ok(out)
+    }
+
     /// Whether a session exists.
     pub fn session_exists(&self, session: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
@@ -439,6 +520,64 @@ mod tests {
         let tail = store.events_since("s_1", 1).unwrap();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].seq, 2);
+    }
+
+    #[test]
+    fn get_session_is_a_single_row_lookup() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_session("s_1", "Only", "mock", "repo-assistant")
+            .unwrap();
+        let ev = Event::UserMessage {
+            content: "hi".into(),
+        };
+        store.append_event("s_1", ev).unwrap();
+
+        let got = store.get_session("s_1").unwrap().expect("session exists");
+        assert_eq!(got.id, "s_1");
+        assert_eq!(got.title, "Only");
+        assert_eq!(got.provider, "mock");
+        assert_eq!(got.tool_policy, "repo-assistant");
+        assert_eq!(got.last_seq, 2); // created + user message
+
+        assert!(store.get_session("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn history_messages_skips_non_message_events() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_session("s_1", "T", "mock", "default").unwrap();
+        // A realistic turn: user msg, streaming delta, tool output, final assistant msg.
+        let turn = [
+            Event::UserMessage {
+                content: "q".into(),
+            },
+            Event::AssistantDelta { text: "par".into() },
+            Event::ToolOutput {
+                call_id: "c".into(),
+                chunk: "noise\n".into(),
+            },
+            Event::AssistantMessage {
+                content: "answer".into(),
+            },
+        ];
+        for ev in turn {
+            store.append_event("s_1", ev).unwrap();
+        }
+
+        // Only the two message events come back, oldest-first — deltas/tool-output skipped.
+        let kinds: Vec<_> = store
+            .history_messages("s_1", None)
+            .unwrap()
+            .iter()
+            .map(|e| e.event.type_tag())
+            .collect();
+        assert_eq!(kinds, ["user.message", "assistant.message"]);
+
+        // A window keeps only the most recent N, still oldest-first.
+        let last1 = store.history_messages("s_1", Some(1)).unwrap();
+        assert_eq!(last1.len(), 1);
+        assert_eq!(last1[0].event.type_tag(), "assistant.message");
     }
 
     #[test]
