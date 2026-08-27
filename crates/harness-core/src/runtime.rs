@@ -21,6 +21,7 @@ use crate::policy::ToolPolicy;
 use crate::provider::{self, CompletionRequest, Message, ProviderEvent, ToolCall};
 use crate::store::Store;
 use crate::tool::{builtin, summarize, ToolHub, ToolSource};
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use harness_proto::{AgentStatus, ApprovalClass, Event, EventEnvelope, ToolStatus};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +67,18 @@ fn derive_scope(_tool: &str, args: &serde_json::Value) -> String {
     "*".to_string()
 }
 
+/// Truncate `s` to at most `max` chars, adding an ellipsis when clipped. Used for the
+/// short one-line summaries in swarm progress + child titles.
+fn clip(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// Shared, cloneable handle to the running agent system.
 #[derive(Clone)]
 pub struct Runtime {
@@ -99,7 +112,15 @@ struct Inner {
     /// Sessions with auto-approve ("loop") mode on — `approve`-class calls run without
     /// prompting (`forbid` still blocked).
     auto_approve: Mutex<HashSet<String>>,
+    /// Sessions that are themselves swarm workers. They don't get `swarm.spawn` offered,
+    /// so a fan-out can't recurse into an exponential spawn storm.
+    swarm_workers: Mutex<HashSet<String>>,
 }
+
+/// The fan-out tool name, intercepted in the execute step (see `run_swarm_spawn`).
+const SWARM_SPAWN_TOOL: &str = "swarm.spawn";
+/// Cap on children per `swarm.spawn` — a runaway-fan-out backstop.
+const MAX_SWARM_CHILDREN: usize = 8;
 
 /// Base system prompt (design doc §6 — assembled from base + profile + preset later).
 const BASE_SYSTEM_PROMPT: &str = "You are a personal agent running inside the user's \
@@ -176,6 +197,9 @@ impl Runtime {
         ToolHub::new()
             .with_source(Box::new(builtin::BuiltinTools::new(workspace.clone())))
             .with_source(Box::new(builtin::ShellTool::new(workspace)))
+            // `swarm.spawn` is advertised here but executed in the runtime (it drives
+            // child sessions); see `run_swarm_spawn`.
+            .with_source(Box::new(crate::tool::swarm::SwarmTools))
     }
 
     fn build(
@@ -212,6 +236,7 @@ impl Runtime {
                 graduated: Mutex::new(HashSet::new()),
                 cancel: Mutex::new(HashMap::new()),
                 auto_approve: Mutex::new(HashSet::new()),
+                swarm_workers: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -534,13 +559,16 @@ impl Runtime {
         let rehearsal = !self.inner.graduated.lock().unwrap().contains(session);
         // Only offer tools the policy would allow — never dangle a forbidden tool in
         // front of the model (saves tokens, avoids guaranteed denials). Providers that
-        // don't do tools (delegated CLIs) ignore this list.
+        // don't do tools (delegated CLIs) ignore this list. Swarm workers are additionally
+        // denied `swarm.spawn` so a fan-out can't recurse into an exponential spawn storm.
+        let is_worker = self.inner.swarm_workers.lock().unwrap().contains(session);
         let catalog: Vec<_> = self
             .inner
             .tools
             .catalog()
             .into_iter()
             .filter(|t| policy.classify(&t.name) != ApprovalClass::Forbid)
+            .filter(|t| !(is_worker && t.name == SWARM_SPAWN_TOOL))
             .collect();
 
         // Intra-turn message history: seeded from the persisted log, then extended with
@@ -790,7 +818,13 @@ impl Runtime {
                 path: None,
             },
         )?;
-        let outcome = self.inner.tools.call(&call.name, &args).await?;
+        // `swarm.spawn` is executed here, not in the hub: it creates and drives child
+        // sessions, which needs the `Runtime`. Everything else routes to the tool hub.
+        let outcome = if call.name == SWARM_SPAWN_TOOL {
+            self.run_swarm_spawn(session, &call.id, &args).await?
+        } else {
+            self.inner.tools.call(&call.name, &args).await?
+        };
         self.emit(
             session,
             Event::ToolOutput {
@@ -807,6 +841,121 @@ impl Runtime {
             },
         )?;
         Ok(outcome.content)
+    }
+
+    /// Execute a `swarm.spawn`: create one child session per task (inheriting the
+    /// parent's provider + preset), run them all in parallel as headless workers, stream
+    /// each result back to the parent as it lands, and return the aggregate. Children are
+    /// real sessions — they show up in the session list and can be opened afterwards.
+    async fn run_swarm_spawn(
+        &self,
+        parent: &str,
+        call_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<crate::tool::ToolOutcome> {
+        use crate::tool::ToolOutcome;
+
+        let tasks: Vec<String> = args
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if tasks.is_empty() {
+            return Ok(ToolOutcome::failed(
+                "swarm.spawn: `tasks` must be a non-empty array of prompt strings",
+            ));
+        }
+        let dropped = tasks.len().saturating_sub(MAX_SWARM_CHILDREN);
+        let tasks: Vec<String> = tasks.into_iter().take(MAX_SWARM_CHILDREN).collect();
+
+        // Children inherit the parent's provider + preset (so the same allowlist applies).
+        let meta = self
+            .inner
+            .store
+            .list_sessions()?
+            .into_iter()
+            .find(|s| s.id == parent)
+            .ok_or_else(|| CoreError::UnknownSession(parent.to_string()))?;
+        let provider = meta.provider;
+        let preset = (meta.tool_policy != "default").then_some(meta.tool_policy);
+
+        // Create all children up front so their ids are known and they appear in the list.
+        let mut children: Vec<(usize, String, String)> = Vec::with_capacity(tasks.len());
+        for (i, task) in tasks.into_iter().enumerate() {
+            let title = format!("swarm: {}", clip(&task, 40));
+            let id = self.create_session_with_preset(&title, Some(&provider), preset.as_deref())?;
+            // Mark as a worker (blocks recursive spawning) and let it run its own tools
+            // unattended — a human already approved the fan-out.
+            self.inner.swarm_workers.lock().unwrap().insert(id.clone());
+            self.set_auto_approve(&id, true);
+            children.push((i, id, task));
+        }
+        let ids: Vec<&str> = children.iter().map(|(_, id, _)| id.as_str()).collect();
+        let mut header = format!("spawned {} agent(s): {}", children.len(), ids.join(", "));
+        if dropped > 0 {
+            header.push_str(&format!(" (capped — {dropped} task(s) dropped)"));
+        }
+        self.emit(
+            parent,
+            Event::ToolOutput {
+                call_id: call_id.to_string(),
+                chunk: header,
+            },
+        )?;
+
+        // Run the workers concurrently; emit each result on the parent as it completes.
+        let mut futs = FuturesUnordered::new();
+        for (idx, id, task) in children {
+            let rt = self.clone();
+            futs.push(async move {
+                let res = rt.run_swarm_child(&id, &task).await;
+                (idx, id, res)
+            });
+        }
+        let mut results: Vec<(usize, String, String)> = Vec::new();
+        while let Some((idx, id, res)) = futs.next().await {
+            let summary = match res {
+                Ok(s) => s,
+                Err(e) => format!("error: {e}"),
+            };
+            self.emit(
+                parent,
+                Event::ToolOutput {
+                    call_id: call_id.to_string(),
+                    chunk: format!("↳ {id}: {}", clip(&summary, 200)),
+                },
+            )?;
+            results.push((idx, id, summary));
+        }
+
+        results.sort_by_key(|(idx, _, _)| *idx);
+        let mut content = format!("Swarm of {} agent(s) finished.\n", results.len());
+        for (_, id, summary) in &results {
+            content.push_str(&format!("\n[{id}]\n{summary}\n"));
+        }
+        Ok(ToolOutcome::ok(content))
+    }
+
+    /// Drive one swarm child to the end of its turn and return its final assistant text.
+    async fn run_swarm_child(&self, child: &str, task: &str) -> Result<String> {
+        self.handle_user_message(child, task).await?;
+        Ok(self
+            .last_assistant(child)?
+            .unwrap_or_else(|| "(no output)".to_string()))
+    }
+
+    /// The most recent assistant message for a session, if any.
+    fn last_assistant(&self, session: &str) -> Result<Option<String>> {
+        let events = self.inner.store.events_since(session, 0)?;
+        Ok(events.into_iter().rev().find_map(|env| match env.event {
+            Event::AssistantMessage { content } => Some(content),
+            _ => None,
+        }))
     }
 
     /// Emit an approval request and block until a human resolves it or it times out
@@ -1307,6 +1456,87 @@ mod tests {
             "denied tool must not start"
         );
         assert!(!rt.config().workspace.join("nope.txt").exists());
+    }
+
+    /// `swarm.spawn` creates one real child session per task, runs each, and streams the
+    /// results back to the parent.
+    #[tokio::test]
+    async fn swarm_spawn_fans_out_to_child_sessions() {
+        let rt = test_runtime();
+        let parent = rt.create_session("Boss", None).unwrap();
+        rt.inner.graduated.lock().unwrap().insert(parent.clone());
+        rt.set_auto_approve(&parent, true); // approve the fan-out without a human
+
+        let before = rt.store().list_sessions().unwrap().len();
+        rt.handle_user_message(
+            &parent,
+            r#"/tool swarm.spawn {"tasks": ["do alpha", "do beta"]}"#,
+        )
+        .await
+        .unwrap();
+
+        // Two child sessions were created, titled "swarm: …".
+        let sessions = rt.store().list_sessions().unwrap();
+        assert_eq!(sessions.len(), before + 2);
+        let workers: Vec<_> = sessions
+            .iter()
+            .filter(|s| s.title.starts_with("swarm:"))
+            .collect();
+        assert_eq!(workers.len(), 2);
+
+        // Each worker ran a turn and produced an assistant message (mock provider).
+        for w in &workers {
+            assert!(
+                rt.last_assistant(&w.id).unwrap().is_some(),
+                "worker {} should have produced output",
+                w.id
+            );
+        }
+
+        // The parent transcript shows the fan-out header + per-child results as tool output.
+        let outputs: Vec<String> = rt
+            .store()
+            .events_since(&parent, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                Event::ToolOutput { chunk, .. } => Some(chunk),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            outputs.iter().any(|o| o.contains("spawned 2 agent(s)")),
+            "expected a spawn header in parent output; got {outputs:?}"
+        );
+    }
+
+    /// A swarm worker is not offered `swarm.spawn`, so fan-out can't recurse.
+    #[tokio::test]
+    async fn swarm_workers_cannot_recurse() {
+        let rt = test_runtime();
+        let worker = rt.create_session("Worker", None).unwrap();
+        rt.inner
+            .swarm_workers
+            .lock()
+            .unwrap()
+            .insert(worker.clone());
+
+        // The offered catalog for a worker excludes swarm.spawn (guards against a spawn
+        // storm), while a normal session is offered it.
+        let normal = rt.create_session("Normal", None).unwrap();
+        let offers_spawn = |sess: &str| {
+            let policy = rt.session_policy(sess);
+            let is_worker = rt.inner.swarm_workers.lock().unwrap().contains(sess);
+            rt.inner
+                .tools
+                .catalog()
+                .into_iter()
+                .filter(|t| policy.classify(&t.name) != ApprovalClass::Forbid)
+                .filter(|t| !(is_worker && t.name == SWARM_SPAWN_TOOL))
+                .any(|t| t.name == SWARM_SPAWN_TOOL)
+        };
+        assert!(offers_spawn(&normal), "a normal session can spawn");
+        assert!(!offers_spawn(&worker), "a worker must not be able to spawn");
     }
 
     /// Approving with `always` records a trust grant; the next matching call auto-runs.
